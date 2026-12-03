@@ -43,6 +43,8 @@
   const RESUME_BACK_PAGES = 1; // "Open next" restarts this many pages before the last page it picked from (safety margin)
   const COOLDOWN_MS = 2 * 60 * 1000; // a lookup site that returns an error is skipped for this long
   const TIMEOUT_MS = 15000;  // per-request timeout (site lookups and qBittorrent)
+  const JAVLIB_RECENT_DAYS = 15;     // javlibrary search page: the "VR, last N days" button covers the month(s) of the last N days
+  const JAVLIB_RECENT_GENRE = '558'; // javlibrary genre id used by that button ("VR"; the value of its block in the Genre Filter)
   // qBittorrent address/login: and the share-ratio limit: use the "⚙" button in the box on the description page.
 
   // ------------------------------------------------------------------
@@ -392,6 +394,10 @@
     });
   }
 
+  // Opens a scene in a background tab right after this one. `setParent`: this tab becomes the new tab's opener, so when
+  // the last of the tabs it opened is closed, the browser goes back to this tab instead of the next tab on the right.
+  const openBg = (url) => GM_openInTab(url, { active: false, insert: true, setParent: true });
+
   // ------------------------- shared UI helpers -------------------------
   const mk = (tag, css, text) => {
     const e = document.createElement(tag);
@@ -586,7 +592,7 @@
         all.title = 'Opens every link in background tabs. On each page, "I want" keeps it in the list, "Close" removes it.';
         all.addEventListener('click', () => {
           // new tabs are inserted right after this one: open in reverse to keep list order left-to-right
-          list.slice().reverse().forEach((it) => GM_openInTab(it.url, { active: false, insert: true }));
+          list.slice().reverse().forEach((it) => openBg(it.url));
         });
         wrap.appendChild(all);
         // loose regex matching file names of the wanted scenes (copied to the clipboard)
@@ -643,7 +649,7 @@
         const ok = todo.filter((t) => t.url), missing = todo.filter((t) => !t.url);
         ok.forEach((t) => addWanted(t.url, t.code));
         // new tabs are inserted right after this one: open in reverse to keep the typed order left-to-right
-        ok.slice().reverse().forEach((t) => GM_openInTab(t.url, { active: false, insert: true }));
+        ok.slice().reverse().forEach((t) => openBg(t.url));
         // the panel is rebuilt by render(): carry the result message (and the codes to retry) over to the new form
         carry = missing.length
           ? { msg: ok.length + ' opened. Not found: ' + missing.map((t) => t.code + (t.err ? ' (site error)' : '')).join(', '),
@@ -746,7 +752,15 @@
     const wanted = bb('★ Wanted', '#c80', 'Scenes marked "I want"');
     const spotted = bb('📁 Folders', '#2a6f97', 'Rapidgator folder links seen on these pages');
     const gear = bb('⚙', '#555', 'Settings (qBittorrent, ignored prefixes, toolbar position…)');
-    bar.append(openAll, ...(openNext ? [openNext] : []), hide, wanted, spotted, gear);
+    // javlibrary: shortcut to the "VR, last N days" search (a link, so a middle click opens it in a new tab)
+    let vrRecent = null;
+    if (/(^|\.)javlibrary\.com$/.test(location.hostname)) {
+      const lang = (/^\/([a-z]{2})\//.exec(location.pathname) || [])[1] || 'en';
+      vrRecent = mk('a', TB_BTN + ';background:#6a4bc4;text-decoration:none;display:inline-block', 'VR, last ' + JAVLIB_RECENT_DAYS + ' days');
+      vrRecent.href = location.origin + '/' + lang + '/search.php#vr-recent';
+      vrRecent.title = 'New search: Genre = VR, released in the last ' + JAVLIB_RECENT_DAYS + ' days (by month)';
+    }
+    bar.append(openAll, ...(openNext ? [openNext] : []), hide, wanted, spotted, ...(vrRecent ? [vrRecent] : []), gear);
     const below = mk('div', 'display:flex;flex-direction:column;align-items:' + side + ';gap:4px');
     col.append(bar, below);
     root.appendChild(col);
@@ -783,6 +797,62 @@
     }
     document.body.appendChild(host);
     return { openAll, openNext, hide };
+  }
+
+  // ------------- javlibrary search page: "VR, last N days" (Combination Search) -------------
+  // The Release Date Filter only has year and month, so "the last N days" becomes: from the month of
+  // (today - N days) to this month. That is one month, or two when the N days cross the 1st of the month.
+  const recentMonths = (days, now) => {
+    const from = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+    return { sy: from.getFullYear(), sm: from.getMonth() + 1, ey: now.getFullYear(), em: now.getMonth() + 1 };
+  };
+  // Fills the site's own form like a user would (click the genre block, pick the 4 date selects), then clicks its
+  // Submit button: the site posts the search and opens the result page itself. Returns an error message, or ''.
+  function javlibRecentSearch() {
+    const block = document.querySelector('#genre_filter .multiselectblock > .block[value="' + JAVLIB_RECENT_GENRE + '"]');
+    if (!block) return 'genre ' + JAVLIB_RECENT_GENRE + ' is not in the Genre Filter';
+    // the site doesn't check for duplicates: only add the genre if it isn't already a filter
+    if (!document.querySelector('#genre_filter .filters [id="genre_' + JAVLIB_RECENT_GENRE + '"]')) block.click();
+    const r = recentMonths(JAVLIB_RECENT_DAYS, new Date());
+    for (const [id, v] of [['start_year', r.sy], ['start_month', r.sm], ['end_year', r.ey], ['end_month', r.em]]) {
+      const sel = document.getElementById(id);
+      if (!sel) return '#' + id + ' not found';
+      sel.value = String(v);
+      if (sel.value !== String(v)) return '#' + id + ' has no option ' + v;   // e.g. a year the site doesn't list yet
+    }
+    const go = document.querySelector('input.combosearch');
+    if (!go) return 'Submit button not found';
+    go.click();
+    return '';
+  }
+  // Button at the toolbar position. With "#vr-recent" at the end of the URL (a bookmark), it runs by itself.
+  function javlibSearchPage() {
+    const [vert, horiz] = getToolbarPos().split('-');
+    const hCss = horiz === 'center' ? 'left:50%;transform:translateX(-50%);' : horiz + ':8px;';
+    const { host, root } = shadowUI('display:block;position:fixed;' + vert + ':8px;' + hCss + 'z-index:2147483647;');
+    const r = recentMonths(JAVLIB_RECENT_DAYS, new Date());
+    const ym = (y, m) => y + '-' + pad(m, 2);
+    const btn = mk('button', 'padding:5px 10px;font:bold 13px Arial,sans-serif;color:#fff;border:0;border-radius:4px;' +
+      'cursor:pointer;margin:0;box-shadow:0 1px 4px #0006;background:#2a8', 'VR, last ' + JAVLIB_RECENT_DAYS + ' days');
+    btn.title = 'Combination search: Genre = VR, Release Date = ' + ym(r.sy, r.sm) + ' to ' + ym(r.ey, r.em) +
+      ' (the filter only has months), then Submit. Needs to be logged in.';
+    const run = () => {
+      const err = javlibRecentSearch();
+      if (err) { btn.textContent = '✖ ' + err; btn.style.background = '#a33'; }
+    };
+    btn.addEventListener('click', run);
+    root.appendChild(btn);
+    document.body.appendChild(host);
+    if (location.hash === '#vr-recent') {
+      // Drop the hash from this tab's history entry, so "Back" from the results doesn't run the search again.
+      history.replaceState(null, '', location.pathname + location.search);
+      // The site binds its handlers right after it turns #accordion into a jQuery UI accordion: wait for that (max 10 s).
+      const t0 = Date.now();
+      const wait = setInterval(() => {
+        if (document.querySelector('#accordion.ui-accordion')) { clearInterval(wait); run(); }
+        else if (Date.now() - t0 > 10000) { clearInterval(wait); btn.textContent += ' (page not ready, click to retry)'; }
+      }, 200);
+    }
   }
 
   // ----------------- single-scene page box (position is a setting, shadow DOM) -----------------
@@ -997,7 +1067,7 @@
       if (!todo.length) { alert('Nothing unchecked to open.'); return; }
       if (getSortAlpha()) todo.sort((x, y) => x.key.localeCompare(y.key, undefined, { numeric: true }));
       todo.reverse(); // new tabs are inserted right after this one
-      todo.forEach((e) => GM_openInTab(e.a.href, { active: false, insert: true }));
+      todo.forEach((e) => openBg(e.a.href));
     });
     // "Open next N": unseen scenes of this page first, then of the following pages (/page/2/, /page/3/...).
     // From page 1, it resumes a few pages before the last page it picked from last time (remembered per listing).
@@ -1049,7 +1119,10 @@
           openNext.textContent = (page === firstPage && firstPage > cur + 1 ? 'Resuming at page ' : 'Page ') + page +
                                  '… (' + picked.length + '/' + LIMIT + ')';
           const url = pageUrl(location.href, page);
-          const r = await get(url);
+          // A pause between pages (the "Delay between requests" setting), then a normal same-origin request with the
+          // page's cookies: Cloudflare sites (javlibrary...) answer 403 to GM_xmlhttpRequest and to fast series of requests.
+          if (fetched) await new Promise((res) => setTimeout(res, getDelay()));
+          const r = await sameGet(url);
           fetched++;
           if (r.status !== 200) { stop = r.status === 404 ? 'No more pages.' : 'Page ' + page + ' failed (HTTP ' + r.status + ').'; break; }
           const doc = new DOMParser().parseFromString(r.text, 'text/html');
@@ -1072,7 +1145,7 @@
         if (picked.length < LIMIT && stop) alert('Only ' + picked.length + ' unseen scenes found. ' + stop);
         if (getSortAlpha()) picked.sort((x, y) => x.key.localeCompare(y.key, undefined, { numeric: true }));
         picked.reverse(); // new tabs are inserted right after this one
-        picked.forEach((e) => GM_openInTab(e.href, { active: false, insert: true }));
+        picked.forEach((e) => openBg(e.href));
       } finally {
         openNext.textContent = label;
         busyNext = false;
@@ -1178,6 +1251,10 @@
     };
 
     if (ls) {
+      if (ls.domain === 'javlibrary.com' && /^\/[a-z]{2}\/search\.php$/i.test(location.pathname)) {
+        javlibSearchPage();                                          // "VR, last N days" button
+        return;
+      }
       if (ls.detail.test(location.pathname)) {                       // a single-scene page
         const code = pageCode();
         const saved = ls.alsoDestination ? savedInfo() : null;
@@ -1379,7 +1456,7 @@
       if (busy) { if (tab) tab.close(); return false; }
       const found = await lookup();
       if (found) {
-        if (tab) tab.location.href = found; else GM_openInTab(found, { active: false, insert: true });
+        if (tab) tab.location.href = found; else openBg(found);
       } else if (tab) {
         // plain Google search so the tab isn't empty
         tab.location.href = 'https://www.google.com/search?q=' + encodeURIComponent(code);
@@ -1423,7 +1500,7 @@
     (async () => {
       for (const p of ready) {
         const url = await p;
-        if (url) GM_openInTab(url, { active: false, insert: true });
+        if (url) openBg(url);
       }
     })();
   });
@@ -1484,7 +1561,7 @@
               if (url) {
                 const f = { code: c.code, url, page: c.page };
                 found.push(f);
-                if (!sortAlpha) { f.opened = true; GM_openInTab(url, { active: false, insert: true }); } // open as soon as found
+                if (!sortAlpha) { f.opened = true; openBg(url); } // open as soon as found
               }
               openNextBtn.textContent = 'Looking up… (' + found.length + '/' + LIMIT + ')';
             }
@@ -1529,7 +1606,7 @@
         if (found.length < LIMIT && stop) alert('Only ' + found.length + ' scenes found. ' + stop);
         if (sortAlpha) found.sort((x, y) => x.code.localeCompare(y.code, undefined, { numeric: true }));
         found.reverse(); // new tabs are inserted right after this one
-        found.filter((f) => !f.opened).forEach((f) => GM_openInTab(f.url, { active: false, insert: true }));
+        found.filter((f) => !f.opened).forEach((f) => openBg(f.url));
       } finally {
         openNextBtn.textContent = label;
         busyNext = false;

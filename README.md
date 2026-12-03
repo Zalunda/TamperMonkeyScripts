@@ -47,6 +47,7 @@ the scene listing sites, without looking at the same scene twice.
   On the listing sites (3xplanet, jav-angel, maxjav, myjavbay) it opens the scene pages directly.
 - Tabs are opened alphabetically by code (can be changed to page order in ⚙). Then go
   through the tabs one by one, deciding on each; this is what feeds the seen list.
+  When you close the last of them, the browser goes back to the listing page they were opened from.
 
 ### Keep a list of wanted scenes
 
@@ -65,6 +66,17 @@ the scene listing sites, without looking at the same scene twice.
   list; a removed folder is never added again, but it is still remembered: **Copy all known** copies the folders
   listed and the removed ones.
 - Everything is kept by Tampermonkey (all tabs and sites share it, it survives restarts).
+
+### Search recent VR scenes (javlibrary)
+
+- On javlibrary's search page (`/en/search.php`), the **VR, last 15 days** button fills the Combination Search
+  (Genre = VR, Release Date from/to) and clicks **Submit**. The site then opens the result page by itself.
+- The date filter only has year and month, so it searches from the month of 15 days ago to the current month:
+  one month (from the 16th onward) or two months (from the 1st to the 15th). Hover over the button to see the months.
+- The toolbar on the other javlibrary pages has the same **VR, last 15 days** button: it opens the search page and
+  runs the search by itself. To do the same from elsewhere, bookmark `https://www.javlibrary.com/en/search.php#vr-recent`.
+- You need to be logged in to javlibrary, and the site refuses a new search made too soon after the last one.
+- The number of days and the genre id are `JAVLIB_RECENT_DAYS` / `JAVLIB_RECENT_GENRE` at the top of the script.
 
 ### qBittorrent
 
