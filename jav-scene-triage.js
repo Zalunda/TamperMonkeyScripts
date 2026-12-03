@@ -564,9 +564,48 @@
   }
 
   // ------------------------------ wanted list UI ------------------------------
+  // Last "Check sukebei" results (this tab only): { scene key: { n, open } or { err } }
+  const sukeRes = {};
+  let sukeMsg = '', sukeBusy = false;
   function wantedPanel() {
     const wrap = mk('div');
     let carry = null; // { msg, input, good } shown in the "Add a scene number" form after the next render()
+    let sukeStatus = null; // the "Check sukebei" status line of the current render()
+    const keyOf = (code) => { const m = LCODE_RE.exec(code || ''); return m ? normKey(m[1], m[2]) : null; };
+    // Searches every wanted scene on sukebei (PARALLEL at a time, with the request delay) and opens, for each
+    // scene that has torrents, its torrent page (one match) or the search results (several).
+    async function checkSukebei(list) {
+      if (sukeBusy) return;
+      const todo = [], seenK = new Set();
+      list.forEach((it) => {
+        const code = it.code || codeIn(it.title) || codeIn(it.url), k = keyOf(code);
+        if (k && !seenK.has(k)) { seenK.add(k); todo.push({ code: code.toUpperCase(), k }); }
+      });
+      if (!todo.length) { sukeMsg = 'No scene code in the list.'; render(); return; }
+      sukeBusy = true;
+      let next = 0, done = 0;
+      sukeMsg = 'Checking sukebei… (0/' + todo.length + ')';
+      // progress only touches the status line: a full render() would clear what is typed in the forms below
+      const progress = () => { sukeMsg = 'Checking sukebei… (' + done + '/' + todo.length + ')'; if (sukeStatus) sukeStatus.textContent = sukeMsg; };
+      render();
+      const worker = async () => {
+        while (next < todo.length) {
+          const t = todo[next++];
+          sukeRes[t.k] = await sukebeiSearch(t.code);
+          done++; progress();
+        }
+      };
+      try {
+        await Promise.all(Array.from({ length: Math.min(getParallel(), todo.length) }, worker));
+      } finally { sukeBusy = false; }
+      const found = todo.filter((t) => sukeRes[t.k] && sukeRes[t.k].n > 0);
+      const errs = todo.filter((t) => sukeRes[t.k] && sukeRes[t.k].err);
+      // new tabs are inserted right after this one: open in reverse to keep list order left-to-right
+      found.slice().reverse().forEach((t) => openBg(sukeRes[t.k].open));
+      sukeMsg = found.length + ' of ' + todo.length + ' found on sukebei' + (found.length ? ' (opened)' : '') + '.' +
+                (errs.length ? ' Failed: ' + errs.map((t) => t.code + ' (' + sukeRes[t.k].err + ')').join(', ') : '');
+      render();
+    }
     function render() {
       wrap.textContent = '';
       const labelOf = (it) => it.code || codeIn(it.title) || codeIn(it.url) || it.url;
@@ -584,7 +623,18 @@
           'border-radius:3px;background:#a44;color:#fff', '✖');
         x.title = 'Remove from the list';
         x.addEventListener('click', () => { removeWanted(it.url); render(); });
-        row.append(a, x);
+        row.append(a);
+        // result of the last "Check sukebei": ✔ N (link to the torrent / search page), ✗ none, ! error
+        const res = sukeRes[keyOf(labelOf(it))];
+        if (res) {
+          const b = mk('a', 'font-size:11px;padding:0 4px;border-radius:3px;text-decoration:none;white-space:nowrap;' +
+            (res.err ? 'background:#a60' : res.n ? 'background:#2a8' : 'background:#555;color:#bbb'),
+            res.err ? '!' : res.n ? '✔ ' + res.n : '✗');
+          b.title = res.err ? 'sukebei: ' + res.err : res.n ? 'Open on sukebei' : 'Nothing on sukebei';
+          if (res.n) { b.href = res.open; b.target = '_blank'; b.rel = 'noopener'; }
+          row.append(b);
+        }
+        row.append(x);
         wrap.appendChild(row);
       });
       if (list.length) {
@@ -595,6 +645,14 @@
           list.slice().reverse().forEach((it) => openBg(it.url));
         });
         wrap.appendChild(all);
+        const sk = mk('button', BTN + 'background:#3582f7;margin-top:6px', sukeBusy ? '🔍 Checking…' : '🔍 Check sukebei');
+        sk.title = 'Searches every wanted scene on sukebei and opens a tab for each one that has a torrent ' +
+                   '(the torrent page, or the search results when there are several)';
+        sk.disabled = sukeBusy;
+        sk.addEventListener('click', () => checkSukebei(list));
+        wrap.appendChild(sk);
+        sukeStatus = mk('div', 'font-size:12px;color:#ccc;margin-bottom:4px', sukeMsg);
+        wrap.appendChild(sukeStatus);
         // loose regex matching file names of the wanted scenes (copied to the clipboard)
         const rx = mk('button', BTN + 'background:#555;margin-top:6px', 'Copy as regex');
         rx.title = 'Loose regex matching file names of the wanted scenes';
@@ -1167,6 +1225,32 @@
     });
   });
 
+  // Per-site throttle: waits until the global delay setting has passed since the last request to that site.
+  // (Declared here, before the listing-site branch returns: the wanted panel uses it on every site.)
+  const lastReq = {};
+  async function throttle(site) {
+    const wait = (lastReq[site.name] || 0) + getDelay() - Date.now();
+    lastReq[site.name] = Date.now() + Math.max(0, wait); // reserve the slot so concurrent lookups queue up
+    if (wait > 0) await new Promise((res) => setTimeout(res, wait));
+  }
+
+  // Searches sukebei for one scene code. Only results whose title holds the code (fuzzy on leading zeros) count.
+  // Returns { n: matching torrents, open: page to open (the torrent's page if only one, else the search) } or { err }.
+  const SUKEBEI = { name: 'sukebei' };
+  const sukebeiSearchUrl = (code) => 'https://sukebei.nyaa.si/?f=0&c=0_0&q=' + encodeURIComponent(code);
+  async function sukebeiSearch(code) {
+    const url = sukebeiSearchUrl(code);
+    await throttle(SUKEBEI);
+    const r = await get(url);
+    if (r.status !== 200) return { err: r.status ? 'HTTP ' + r.status : 'no response' };
+    const doc = new DOMParser().parseFromString(r.text, 'text/html');
+    if (!doc.querySelector('table.torrent-list') && BLOCK_RE.test(r.text.slice(0, 3000))) return { err: 'anti-bot page' };
+    const re = codeRegex(code);
+    const hits = [...doc.querySelectorAll('table.torrent-list tbody tr td[colspan="2"] a:not(.comments)')]
+      .filter((a) => re.test(a.textContent));
+    return { n: hits.length, open: hits.length === 1 ? new URL(hits[0].getAttribute('href'), url).href : url };
+  }
+
   // Same-origin GET with the page's own cookies / referrer (a real browser request, unlike GM_xmlhttpRequest).
   const sameGet = async (url) => {
     try { const r = await fetch(url, { credentials: 'include' }); return { status: r.status, text: await r.text(), url: r.url }; }
@@ -1327,14 +1411,6 @@
 
   // ============================ NYAA SIDE ============================
   // Returns the URL of the first site that has the scene, or null.
-  // Per-site throttle: waits until the global delay setting has passed since the last request to that site.
-  const lastReq = {};
-  async function throttle(site) {
-    const wait = (lastReq[site.name] || 0) + getDelay() - Date.now();
-    lastReq[site.name] = Date.now() + Math.max(0, wait); // reserve the slot so concurrent lookups queue up
-    if (wait > 0) await new Promise((res) => setTimeout(res, wait));
-  }
-
   async function findScene(code, onProgress) {
     const [prefix, num] = code.split('-');
     const re = codeRegex(code);
