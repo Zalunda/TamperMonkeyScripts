@@ -2,9 +2,8 @@
 
 | Item | Description |
 |------|-------------|
-| [jav-scene-triage.js](jav-scene-triage.js) | **JAV Scene Triage**, a Tampermonkey script: finds scene descriptions, remembers seen scenes across sites, opens all unseen scenes, keeps a wanted list and a list of the Rapidgator folders seen (for rgwatch). |
+| [jav-scene-triage.js](jav-scene-triage.js) | **JAV Scene Triage**, a Tampermonkey script: finds scene descriptions, remembers seen scenes across sites, opens all unseen scenes, keeps a wanted list and a list of the Rapidgator folders seen. |
 | [startup-pinned-tab/](startup-pinned-tab/) | Small Chrome extension: on browser start, switches to the first pinned tab and closes the blank New Tab page. |
-| [rg-folder-diff/](rg-folder-diff/) | **rgwatch**, a Python app with a small web UI: watches public Rapidgator folders, keeps every file seen in plain JSON files, analyses which folders hold JAV, and lets you search them and copy the links you want into JDownloader, instead of re-crawling whole folders. |
 
 ## What the script does
 
@@ -57,13 +56,12 @@ the scene listing sites, without looking at the same scene twice.
 - On listing pages, wanted scenes get an orange **★ wanted** badge instead of the grey "✓ seen" one, and they are never greyed out or hidden by **Hide seen**.
 - **✖ Not interested** on a wanted scene removes it from the list.
 
-### Keep a list of Rapidgator folders (for rgwatch)
+### Keep a list of Rapidgator folders
 
 - On scene pages, the script already looks for download links (the page itself and, on javlibrary, all the
   comments). Every Rapidgator **folder** link it finds there also goes to a list (nothing is sent anywhere).
 - The **📁 Folders (n)** toolbar button shows it, newest first, with the site where each was seen. **Copy** copies
-  the folders listed, one line per folder (link, date, page); paste it in rgwatch's **Probe** tab, which tells which
-  folders hold scenes you don't have yet. **✖** removes one (e.g. a folder you already watch), **Clear** empties the
+  the folders listed, one line per folder (link, date, page), to paste wherever you need them. **✖** removes one (e.g. a folder you already watch), **Clear** empties the
   list; a removed folder is never added again, but it is still remembered: **Copy all known** copies the folders
   listed and the removed ones.
 - Everything is kept by Tampermonkey (all tabs and sites share it, it survives restarts).

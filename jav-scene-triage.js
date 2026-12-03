@@ -184,7 +184,7 @@
   const removeWanted = (url) => { const w = getWanted(); delete w[normUrl(url)]; GM_setValue(WANT, w); };
   const isWanted = (url) => !!getWanted()[normUrl(url)];
 
-  // Rapidgator folders spotted on these pages, for rgwatch's Probe tab: { folder id: {url, name, first, page} }.
+  // Rapidgator folders spotted on these pages: { folder id: {url, name, first, page} }.
   // Every folder link the download-link scan finds (scene pages: the page itself and the javlibrary comments) is
   // kept; copy the list from the toolbar ("📁 Folders"). Nothing is sent anywhere.
   const SPOT = 'spottedFolders';
@@ -222,7 +222,7 @@
     if (added.size) GM_setValue(SPOT, all);
     return added;
   }
-  // One line per folder: URL <tab> date first seen <tab> page it was seen on (what rgwatch's Probe tab reads).
+  // One line per folder: URL <tab> date first seen <tab> page it was seen on (text, easy to paste in another tool).
   const spottedLines = (list) => list.map((it) => it.url + '\t' + (it.first || '').slice(0, 10) + '\t' + (it.page || '')).join('\r\n') + '\r\n';
   async function copyText(text) {
     try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* fall back below */ }
@@ -681,7 +681,7 @@
       const removed = getRemovedSpotted().length;
       wrap.appendChild(mk('div', 'font-weight:bold;margin-bottom:4px', '📁 Rapidgator folders (' + list.length + ')'));
       wrap.appendChild(mk('div', 'font-size:12px;color:#aaa;margin-bottom:6px',
-        'Folder links seen on these pages. Copy them and paste them in rgwatch → Probe, which tells which ones have scenes you don\'t have yet.'));
+        'Folder links seen on these pages. Copy them to paste them wherever you need them (one line per folder: link, date, page).'));
       const msg = mk('div', 'font-size:12px;color:#6e6;margin-bottom:4px');
       const copyBtn = (label, allKnown, n, title) => {
         const b = mk('button', BTN + 'background:#2a6f97', label + ' (' + n + ')');
@@ -744,7 +744,7 @@
     const openNext = withNext && nextCount ? bb('Open next ' + nextCount, '#2a8', 'Opens the next ' + nextCount + ' unseen scenes, following the next pages if needed') : null;
     const hide = bb('', '#3582f7');
     const wanted = bb('★ Wanted', '#c80', 'Scenes marked "I want"');
-    const spotted = bb('📁 Folders', '#2a6f97', 'Rapidgator folder links seen on these pages, to paste in rgwatch → Probe');
+    const spotted = bb('📁 Folders', '#2a6f97', 'Rapidgator folder links seen on these pages');
     const gear = bb('⚙', '#555', 'Settings (qBittorrent, ignored prefixes, toolbar position…)');
     bar.append(openAll, ...(openNext ? [openNext] : []), hide, wanted, spotted, gear);
     const below = mk('div', 'display:flex;flex-direction:column;align-items:' + side + ';gap:4px');
