@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>rgwatch</title>
+<style>
+  :root { --bg:#f6f7f9; --panel:#fff; --fg:#1d2329; --muted:#6b7580; --line:#e2e5e9; --accent:#2563eb; --new:#16a34a; --warn:#b45309; --err:#dc2626; --row:#f9fafb; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14171a; --panel:#1c2024; --fg:#e4e7ea; --muted:#8b949e; --line:#2c3238; --accent:#60a5fa; --new:#4ade80; --warn:#fbbf24; --err:#f87171; --row:#20252a; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:13px/1.4 system-ui, Segoe UI, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; align-items:center; gap:16px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:15px; margin:0; }
+  nav button { background:none; border:0; padding:6px 10px; border-radius:6px; color:var(--muted); cursor:pointer; font:inherit; }
+  nav button.on { background:var(--bg); color:var(--fg); font-weight:600; }
+  #crawlState { margin-left:auto; color:var(--muted); }
+  main { padding:12px 16px; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; }
+  input[type=text], input[type=number], select { font:inherit; padding:4px 6px; border:1px solid var(--line); border-radius:5px; background:var(--panel); color:var(--fg); }
+  textarea { font:12px/1.4 ui-monospace, Consolas, monospace; width:100%; box-sizing:border-box; padding:6px; border:1px solid var(--line); border-radius:5px; background:var(--panel); color:var(--fg); }
+  button.b { font:inherit; padding:4px 10px; border:1px solid var(--line); border-radius:5px; background:var(--panel); color:var(--fg); cursor:pointer; }
+  button.b:hover { border-color:var(--accent); }
+  button.p { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.s { padding:1px 6px; font-size:12px; }
+  table { width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--line); }
+  th, td { padding:4px 8px; border-bottom:1px solid var(--line); text-align:left; vertical-align:middle; white-space:nowrap; }
+  th { font-weight:600; color:var(--muted); background:var(--panel); position:sticky; top:45px; z-index:2; }
+  th[data-sort] { cursor:pointer; user-select:none; } th[data-sort]:hover, th.sorted { color:var(--fg); }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  td.wrap { white-space:normal; word-break:break-all; }
+  tr:hover td { background:var(--row); }
+  tr.off td { opacity:.45; }
+  .tw { display:inline-block; width:16px; cursor:pointer; color:var(--muted); user-select:none; }
+  .badge { display:inline-block; padding:0 5px; border-radius:4px; font-size:11px; margin-left:4px; border:1px solid currentColor; }
+  .bnew { color:var(--new); } .bwarn { color:var(--warn); } .berr { color:var(--err); } .bmut { color:var(--muted); }
+  a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:underline; }
+  .muted { color:var(--muted); }
+  .ivl { width:60px; }
+  pre#log { background:var(--panel); border:1px solid var(--line); padding:8px; height:300px; overflow:auto; font:12px/1.35 Consolas, monospace; white-space:pre-wrap; }
+  .grid2 { display:grid; grid-template-columns: 300px 220px; gap:6px 10px; align-items:center; }
+  .hidden { display:none; }
+  .pager { margin-top:8px; display:flex; gap:8px; align-items:center; }
+  .hint { color:var(--muted); margin:6px 0 10px; max-width:950px; }
+  code { font-size:12px; }
+  tr.nw td { opacity: .55; } tr.nw td.fname a { text-decoration: line-through; }
+  .prog { margin: 8px 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+  .prog .now { margin-bottom: 6px; }
+  .prog .stats { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+  .prog .stats b { font-variant-numeric: tabular-nums; }
+  .prog .bar2 { height: 6px; background: rgba(127,127,127,.2); border-radius: 3px; margin: 6px 0; overflow: hidden; }
+  .prog .bar2 div { height: 100%; background: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>rgwatch</h1>
+  <nav id="tabs">
+    <button data-tab="folders" class="on">Folders</button>
+    <button data-tab="files">Files</button>
+    <button data-tab="probe">Probe</button>
+    <button data-tab="crawl">Crawl</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <span id="crawlState"></span>
+</header>
+<main>
+
+<!-- ============================== Folders -->
+<section id="t-folders">
+  <div class="bar">
+    <input type="text" id="addUrl" placeholder="https://rg.to/folder/123/name.html" size="45">
+    <button class="b p" id="addBtn">Add root folder</button>
+    <span style="width:16px"></span>
+    <input type="text" id="fFilter" placeholder="Filter by name…">
+    <select id="fAnalysis">
+      <option value="">Any analysis</option><option value="jav">JAV</option><option value="no-jav">No JAV</option>
+      <option value="empty">Empty</option><option value="none">Not read yet</option>
+    </select>
+    <label><input type="checkbox" id="fNew"> only new / with warnings</label>
+    <label><input type="checkbox" id="fHideSkip"> hide skipped</label>
+    <button class="b" id="expandAll">Expand all</button>
+    <button class="b" id="collapseAll">Collapse all</button>
+    <button class="b" id="reviewedBtn" title="Folders found after this click are shown as new">Mark all reviewed</button>
+  </div>
+  <p class="hint"><b>Mode</b>: <i>Auto</i> = roots are checked on schedule (<i>Rarely</i> if analysed No JAV, or <i>static</i>: the newest
+    file below it is older than <i>static_after_days</i>), subfolders are read once.
+    <i>Need update</i> = checked again every <i>Every (h)</i>. <i>Rarely</i> = checked every <i>rare_check_days</i> (180), just in case.
+    <i>Once</i> = read once.
+    <i>Skip</i> = never read, nor anything below. <b>Analysis</b>: a JAV file has a scene code and is a video ≥ the size in the Settings tab, or an archive.</p>
+  <table>
+    <thead><tr>
+      <th>Mode</th><th>Folder</th><th>Analysis</th>
+      <th class="num">Files</th><th class="num" title="Videos at least jav_min_video_mb">Big videos</th><th class="num">JAV files</th>
+      <th title="For Need update: check every N hours (empty = default)">Every (h)</th><th title="Approximate upload date of the newest file in this folder or below (from the site's internal file numbers). ≥: not every folder below is dated yet">Newest file</th><th>Last read</th><th>Status</th><th></th>
+    </tr></thead>
+    <tbody id="treeBody"></tbody>
+  </table>
+</section>
+
+<!-- ============================== Files -->
+<section id="t-files" class="hidden">
+  <div class="bar">
+    <input type="text" id="qText" placeholder="Search name or code…" size="22">
+    <input type="text" id="qCodes" placeholder="JAV codes: SIVR-300 DSVR-992…" size="26" title="Scene codes, separated by spaces or commas: matched like the Tampermonkey regex (any separator, leading zeros)">
+    <label title="Adds the files whose name matches this regex to the search text and JAV codes results (a leading regex: is ignored; case is ignored)"><input type="checkbox" id="qRxOn"> regex</label>
+    <input type="text" id="qRx" placeholder="regex:(…)" size="12">
+    <select id="qType" title="Videos: files with one of the video extensions and at least the minimum video size (Settings tab)"><option value="video" selected>Videos</option><option value="all">All files</option></select>
+    <select id="qNw" title="Files you marked as not working"><option value="hide" selected>hide not working</option><option value="show">show not working</option><option value="only">only not working</option></select>
+    <label><input type="checkbox" id="qGroup"> one row per scene</label>
+  </div>
+  <div class="bar">
+    <span id="qCount"></span>
+    <span id="qNwCount" class="muted"></span>
+    <button class="b" id="qCopy" title="Copy the links of every file matching these filters (all pages), one per line, for JDownloader's LinkGrabber">Copy links</button>
+    <span id="qCopyMsg" class="muted"></span>
+  </div>
+  <table><thead id="filesHead"></thead><tbody id="filesBody"></tbody></table>
+  <div class="pager"><button class="b" id="qPrev">◀ Prev</button><span id="qPage" class="muted"></span><button class="b" id="qNext">Next ▶</button></div>
+</section>
+
+<!-- ============================== Probe -->
+<section id="t-probe" class="hidden">
+  <p class="hint">Folders you spotted while browsing: in JAV Scene Triage's toolbar, <i>📁 Folders → Copy all</i>, then paste here
+    (any text with folder links works too; each folder is kept once). <b>Probe</b> looks at the ones you don't watch yet: the first and last
+    page of the folder (up to 200 files from both ends) and the date of its newest file, 1 to 3 requests per folder with the crawl's pauses
+    (not while a crawl runs). <i>New scenes</i> = scene codes you don't have in any folder you watch; <i>≈ in folder</i> scales that
+    sample to the whole folder.</p>
+  <textarea id="spPaste" rows="4" placeholder="Paste folder links here…"></textarea>
+  <div class="bar">
+    <button class="b p" id="spAdd">Add</button><span id="spAddMsg" class="muted"></span>
+  </div>
+  <div class="bar">
+    <button class="b" id="spProbe">Probe new folders</button>
+    <button class="b" id="spStop">Stop</button>
+    <span id="spRun" class="muted"></span>
+    <select id="spShow"><option value="todo" selected>to look at</option><option value="all">all</option><option value="ignored">ignored</option><option value="known">already watched</option></select>
+    <span id="spCount" class="muted"></span>
+  </div>
+  <table><thead><tr><th>Folder</th><th class="num" title="Files and subfolders in the folder">Items</th>
+    <th class="num" title="Scene codes in the sample you don't have yet">New scenes</th><th class="num" title="New scenes in the whole folder, if it is like the sample">≈ in folder</th>
+    <th>New series</th><th>Newest file</th><th>Seen on</th><th>Added</th><th></th></tr></thead><tbody id="spBody"></tbody></table>
+</section>
+
+<!-- ============================== Crawl -->
+<section id="t-crawl" class="hidden">
+  <div class="bar">
+    <button class="b p" id="runBtn">Run crawl now</button>
+    <label title="Optional, for a test run: stop after this many requests. Empty = no limit.">max requests <input type="number" id="runMax" class="ivl" placeholder="no limit"></label>
+    <button class="b" id="stopBtn">Stop</button>
+    <span id="runMsg" class="muted"></span>
+    <span id="pauseMsg"></span>
+  </div>
+  <div id="progress" class="prog hidden"></div>
+  <pre id="log"></pre>
+  <h3>Last runs <span class="muted" style="font-weight:normal">(data/runs.jsonl)</span></h3>
+  <table><thead><tr><th>Started</th><th>Ended</th><th>Status</th><th class="num">Requests</th><th class="num" title="Part of the requests: newest-file date lookups (and, for folders read before dates existed, one newest-first re-read)">Date requests</th><th class="num">New files</th><th class="num">New JAV</th><th>Warnings</th></tr></thead><tbody id="runsBody"></tbody></table>
+</section>
+
+<!-- ============================== Settings -->
+<section id="t-settings" class="hidden">
+  <h3>Settings <span class="muted" style="font-weight:normal">(data/config.json)</span></h3>
+  <div class="grid2" id="settingsGrid"></div>
+  <div class="bar" style="margin-top:8px">
+    <button class="b p" id="saveSettings">Save settings</button>
+    <button class="b" id="analyseBtn" title="Re-apply the JAV rule to every stored file, e.g. after changing the size or extensions (no requests)">Re-analyse stored files</button>
+    <span id="setMsg" class="muted"></span>
+  </div>
+  <p class="hint" id="dataDir"></p>
+</section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtN = (n) => (n || 0).toLocaleString();
+const ago = (iso) => {
+  if (!iso) return '<span class="muted">never</span>';
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  const t = s < 3600 ? Math.round(s / 60) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' d';
+  return '<span title="' + esc(new Date(iso).toLocaleString()) + '">' + t + ' ago</span>';
+};
+const newestCell = (f) => {
+  if (!f.newest_at) return '<span class="muted">' + (f.newest_complete ? '—' : '?') + '</span>';
+  const d = new Date(f.newest_at), days = (Date.now() - d) / 86400000;
+  const txt = days < 45 ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short' });
+  return '<span title="about ' + esc(d.toLocaleDateString()) + (f.newest_complete ? '' : ', or newer: not every folder below is dated yet') + '"' +
+    (f.newest_complete ? '' : ' class="muted"') + '>' + (f.newest_complete ? '~' : '≥ ') + esc(txt) + '</span>';
+};
+async function api(path, opts = {}) {
+  const o = { method: opts.method || 'GET', headers: { 'X-Rgwatch': '1' } };
+  if (opts.body !== undefined) { o.body = JSON.stringify(opts.body); o.headers['Content-Type'] = 'application/json'; }
+  const r = await fetch(path, o);
+  const ct = r.headers.get('Content-Type') || '';
+  const data = ct.includes('json') ? await r.json() : await r.text();
+  if (!r.ok) { if (!opts.quiet) alert((data && data.error) || r.statusText); throw new Error((data && data.error) || r.statusText); }
+  return data;
+}
+
+// ---------------------------------------------------------------- tabs
+let tab = location.hash.slice(1).split('/')[0] || localStorage.rgTab || 'folders';
+const expandOnLoad = location.hash.endsWith('/expand');   // #folders/expand
+function showTab(t) {
+  if (!document.getElementById('t-' + t)) t = 'folders';
+  tab = t; localStorage.rgTab = t; history.replaceState(null, '', '#' + t);
+  document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
+  document.querySelectorAll('main > section').forEach((s) => s.classList.toggle('hidden', s.id !== 't-' + t));
+  ({ folders: loadTree, files: loadFiles, probe: loadSpotted, crawl: loadCrawl, settings: loadSettings })[t]();
+}
+document.querySelectorAll('#tabs button').forEach((b) => b.onclick = () => showTab(b.dataset.tab));
+
+// ---------------------------------------------------------------- folders
+const MODE_LABEL = { auto: 'Auto', update: 'Need update', rare: 'Rarely', once: 'Once', skip: 'Skip' };
+let folders = {}, open = new Set(JSON.parse(localStorage.rgOpen || '[]'));
+const saveOpen = () => localStorage.rgOpen = JSON.stringify([...open]);
+async function loadTree() {
+  const d = await api('/api/tree');
+  folders = {}; d.folders.forEach((f) => folders[f.id] = f);
+  const sum = (id) => { const f = folders[id], s = f.stats || { files: 0, big_videos: 0, jav: 0 };
+    let a = [s.files, s.big_videos, s.jav, f.is_new || f.note ? 1 : 0];
+    f.children.forEach((c) => { const b = sum(c); a = a.map((x, i) => x + b[i]); }); f.sub = a; return a; };
+  Object.values(folders).filter((f) => !f.parent).forEach((f) => sum(f.id));
+  if (expandOnLoad) Object.values(folders).forEach((f) => f.children.length && open.add(f.id));
+  renderTree();
+  setCrawlState(d.crawl_running, d.paused_until);
+}
+function renderTree() {
+  const filter = $('#fFilter').value.trim().toLowerCase(), an = $('#fAnalysis').value, onlyNew = $('#fNew').checked, hideSkip = $('#fHideSkip').checked;
+  const rows = [];
+  const match = (f) => (!filter || f.relpath.toLowerCase().includes(filter)) && (!onlyNew || f.is_new || f.note)
+    && (!an || (an === 'none' ? !f.analysis : f.analysis === an));
+  const anyBelow = (f) => (!hideSkip || f.eff_mode !== 'skip') && (match(f) || f.children.some((c) => anyBelow(folders[c])));
+  const searching = filter || onlyNew || an;
+  const walk = (id, depth) => {
+    const f = folders[id];
+    if (!anyBelow(f)) return;
+    const isOpen = searching || open.has(id);
+    rows.push(rowHtml(f, depth, isOpen));
+    if (isOpen) f.children.forEach((c) => walk(c, depth + 1));
+  };
+  Object.values(folders).filter((f) => !f.parent).sort((a, b) => a.name.localeCompare(b.name)).forEach((f) => walk(f.id, 0));
+  $('#treeBody').innerHTML = rows.join('') || '<tr><td colspan="11" class="muted">No folders: add a root folder above.</td></tr>';
+}
+function analysisBadge(f) {
+  const s = f.stats || {};
+  if (!f.analysis) return '<span class="muted">—</span>';
+  if (f.analysis === 'jav') return '<span class="badge bnew">JAV ' + (s.files ? Math.round(100 * s.jav / s.files) : 0) + '%</span>';
+  if (f.analysis === 'no-jav') return '<span class="badge bwarn">No JAV</span>';
+  return '<span class="badge bmut">' + (f.children.length ? 'Subfolders only' : 'Empty') + '</span>';
+}
+function rowHtml(f, depth, isOpen) {
+  const [files, bigv, jav, flagged] = f.sub;
+  const kids = f.children.length;
+  const tw = kids ? '<span class="tw" data-tw="' + f.id + '">' + (isOpen ? '▾' : '▸') + '</span>' : '<span class="tw"></span>';
+  const opts = Object.keys(MODE_LABEL).map((m) => '<option value="' + m + '"' + (f.mode === m ? ' selected' : '') + '>' +
+    (m === 'auto' ? 'Auto → ' + MODE_LABEL[f.eff_mode] : MODE_LABEL[m]) + '</option>').join('');
+  let status = '';
+  if (f.is_new) status += '<span class="badge bnew">new</span>';
+  if (f.eff_mode === 'skip' && f.mode === 'auto') status += '<span class="badge bmut">' + esc(f.eff_why) + '</span>';
+  if (f.mode === 'auto' && f.eff_why.startsWith('static')) status += '<span class="badge bmut" title="' + esc(f.eff_why) +
+    '. Use read next run, or set Need update, to check it anyway.">static</span>';
+  if (f.status === 'gone') status += '<span class="badge berr" title="' + esc(f.note) + '">gone</span>';
+  else if (f.status === 'error') status += '<span class="badge berr" title="' + esc(f.note) + '">error</span>';
+  else if (f.note) status += '<span class="badge bwarn" title="' + esc(f.note) + '">⚠ warning</span>';
+  if (f.full_state === 'running') status += '<span class="badge bwarn">full scan ' + (f.full_resume_page || 0) + ' / ' + Math.ceil((f.total || 0) / 100) + '</span>';
+  if (f.total !== null && f.total !== undefined) status += ' <span class="muted">' + fmtN(f.total) + ' listed</span>';
+  if (kids && !isOpen && flagged) status += '<span class="badge bwarn" title="new or warnings below">' + flagged + ' below</span>';
+  const acts = ['<button class="b s" data-act="checknow" data-id="' + f.id + '" title="Read it at the next crawl, whatever the mode">read next run</button>'];
+  if ((f.total || 0) > 5000) acts.push('<button class="b s" data-act="rescan" data-id="' + f.id + '" title="Read every page again (spread over runs)">full rescan</button>');
+  if (f.is_root) acts.push('<button class="b s" data-act="remove" data-id="' + f.id + '">remove</button>');
+  const sub = (n, own) => kids && n !== own ? fmtN(n) + ' <span class="muted" title="this folder only">(' + fmtN(own) + ')</span>' : fmtN(n);
+  const s = f.stats || {};
+  return '<tr class="' + (f.eff_mode === 'skip' ? 'off' : '') + '">' +
+    '<td><select data-mode="' + f.id + '" title="' + esc(f.eff_why) + '">' + opts + '</select></td>' +
+    '<td style="padding-left:' + (8 + depth * 18) + 'px">' + tw + '<a href="' + esc(f.url) + '" target="_blank" rel="noreferrer">' + esc(f.name) + '</a>' +
+      (kids ? ' <span class="muted">(' + kids + ')</span>' : '') + '</td>' +
+    '<td>' + analysisBadge(f) + '</td>' +
+    '<td class="num">' + sub(files, s.files) + '</td><td class="num">' + sub(bigv, s.big_videos) + '</td><td class="num">' + sub(jav, s.jav) + '</td>' +
+    '<td><input type="number" class="ivl" data-ivl="' + f.id + '" value="' + (f.interval_hours ?? '') + '" placeholder="' + f.eff_interval + '"' +
+      (f.eff_mode === 'update' || f.eff_mode === 'rare' ? '' : ' title="Only used in Need update and Rarely modes"') + '></td>' +
+    '<td>' + newestCell(f) + '</td><td>' + ago(f.last_scan) + '</td><td>' + status + '</td><td>' + acts.join(' ') + '</td></tr>';
+}
+$('#treeBody').addEventListener('click', async (e) => {
+  const t = e.target;
+  if (t.dataset.tw) { open.has(t.dataset.tw) ? open.delete(t.dataset.tw) : open.add(t.dataset.tw); saveOpen(); renderTree(); return; }
+  if (!t.dataset.act) return;
+  const id = t.dataset.id, f = folders[id];
+  if (t.dataset.act === 'remove') {
+    if (!confirm('Stop scanning root folder "' + f.name + '"?')) return;
+    const forget = confirm('Also delete what was collected under it (its folders in folders.json and its file list)?\nOK = delete, Cancel = keep the data.');
+    await api('/api/roots?id=' + id + (forget ? '&forget=1' : ''), { method: 'DELETE' });
+  } else {
+    await api('/api/folder/' + id + '/' + t.dataset.act, { method: 'POST' });
+    t.textContent = 'requested ✓';
+    return;
+  }
+  loadTree();
+});
+$('#treeBody').addEventListener('change', async (e) => {
+  const t = e.target;
+  if (t.dataset.mode) await api('/api/folder/' + t.dataset.mode, { method: 'POST', body: { mode: t.value } });
+  else if (t.dataset.ivl) await api('/api/folder/' + t.dataset.ivl, { method: 'POST', body: { interval_hours: t.value } });
+  else return;
+  loadTree();
+});
+$('#addBtn').onclick = async () => {
+  const url = $('#addUrl').value.trim(); if (!url) return;
+  await api('/api/roots', { method: 'POST', body: { url } });
+  $('#addUrl').value = ''; loadTree();
+};
+$('#reviewedBtn').onclick = async () => { await api('/api/reviewed', { method: 'POST' }); loadTree(); };
+['#fFilter', '#fNew', '#fHideSkip', '#fAnalysis'].forEach((s) => $(s).addEventListener('input', renderTree));
+$('#expandAll').onclick = () => { Object.values(folders).forEach((f) => f.children.length && open.add(f.id)); saveOpen(); renderTree(); };
+$('#collapseAll').onclick = () => { open.clear(); saveOpen(); renderTree(); };
+
+// ---------------------------------------------------------------- files
+let fOffset = 0; const LIMIT = 200;
+// column sort, kept in this browser: newest first by default; click a header to sort on it, again to reverse it
+let fSort = JSON.parse(localStorage.rgSort || '{"key":"seen","dir":"desc"}');
+function th(key, label, cls) {
+  const on = fSort.key === key;
+  return '<th data-sort="' + key + '"' + (on || cls ? ' class="' + [on ? 'sorted' : '', cls || ''].join(' ').trim() + '"' : '') +
+    ' title="Sort on this column">' + label + (on ? (fSort.dir === 'asc' ? ' ▲' : ' ▼') : '') + '</th>';
+}
+// "SIVR-300 dsvr 992, DSVR-0494" -> (?<![A-Za-z])(DSVR.*(?<!\d)0*(494|992)(?!\d)|SIVR.*(?<!\d)0*300(?!\d)), like the Tampermonkey script
+function codesToRegex(text) {
+  const by = {};
+  for (const m of text.matchAll(/(\d{0,4}[A-Za-z]+)[-_ ]*(\d+)/g)) {
+    const p = m[1].toUpperCase(), n = String(parseInt(m[2], 10));
+    (by[p] = by[p] || new Set()).add(n);
+  }
+  const parts = Object.keys(by).sort().map((p) => { const n = [...by[p]]; return p + '.*(?<!\\d)0*' + (n.length > 1 ? '(' + n.join('|') + ')' : n[0]) + '(?!\\d)'; });
+  return parts.length ? '(?<![A-Za-z])(' + parts.join('|') + ')' : '';
+}
+let fSeq = 0, fTimer, lastFilesQuery = null, lastFilesTotal = 0;
+function filesSoon() { clearTimeout(fTimer); fTimer = setTimeout(() => { fOffset = 0; loadFiles(); }, 300); }
+async function loadFiles() {
+  if (!Object.keys(folders).length) await loadTree();
+  const group = $('#qGroup').checked;
+  $('#qCount').textContent = 'loading…'; $('#qNwCount').textContent = '';
+  const rx2 = codesToRegex($('#qCodes').value);
+  $('#qCodes').title = rx2 ? 'As regex: ' + rx2 : 'Scene codes, separated by spaces or commas';
+  const p = new URLSearchParams({ q: $('#qText').value.trim(), limit: LIMIT, offset: fOffset, sort: fSort.key, dir: fSort.dir,
+    type: $('#qType').value, nw: $('#qNw').value, group: group ? 'code' : '', rx: $('#qRxOn').checked ? $('#qRx').value.trim() : '', rx2 });
+  lastFilesQuery = p;
+  const seq = ++fSeq;
+  let d;
+  try { d = await api('/api/files?' + p, { quiet: true }); } catch (e) { if (seq === fSeq) $('#qCount').textContent = '⚠ ' + e.message; return; }
+  if (seq !== fSeq) return;   // a newer search was started meanwhile
+  lastFilesTotal = d.total;
+  $('#qCopyMsg').textContent = '';
+  $('#qCount').textContent = fmtN(d.total) + (group ? ' scene(s)' : ' file(s)');
+  const nwMode = $('#qNw').value, nwN = d.not_working || 0;   // matches marked not working (counted in files, also in scene mode)
+  $('#qNwCount').textContent = !nwN || nwMode === 'only' ? '' :
+    '[' + fmtN(nwN) + (group ? ' not working file(s)' : ' not working') + (nwMode === 'hide' ? ', hidden' : '') + ']';
+  $('#qNwCount').title = nwMode === 'hide' ? 'Matching files you marked not working, left out of the list and of Copy links. Choose "show not working" to see them.' : '';
+  $('#qPage').textContent = d.total ? (fOffset + 1) + '–' + Math.min(fOffset + LIMIT, d.total) : '';
+  if (group) {
+    $('#filesHead').innerHTML = '<tr>' + th('scene', 'Scene') + th('files', 'Files', 'num') + '<th>Example</th><th>Folders</th>' + th('seen', 'First seen') + '</tr>';
+    $('#filesBody').innerHTML = d.items.map((r) => '<tr><td><b>' + esc(r.code) + '</b></td><td class="num">' + r.parts + '</td><td class="wrap">' + esc(r.name) +
+      '</td><td class="wrap muted">' + esc(r.folders.join(' · ')) + '</td><td>' + ago(r.seen) + '</td></tr>').join('');
+  } else {
+    $('#filesHead').innerHTML = '<tr>' + th('scene', 'Scene') + th('file', 'File') + th('size', 'Size') + '<th>JAV</th><th>Folder</th>' + th('seen', 'First seen') + '<th></th></tr>';
+    $('#filesBody').innerHTML = d.items.map((r) => '<tr' + (r.not_working ? ' class="nw"' : '') + '><td>' + esc(r.code || '') + '</td><td class="wrap fname"><a href="' + esc(r.url) + '" target="_blank" rel="noreferrer">' +
+      esc(r.name) + '</a></td><td>' + esc(r.size) + '</td><td>' + (r.jav ? '✓' : '') + '</td><td class="wrap muted">' + esc(r.folder_path) + '</td><td>' + ago(r.seen) + '</td>' +
+      '<td><button class="b s" data-nw="' + esc(r.id) + '" data-on="' + (r.not_working ? '0' : '1') + '" data-name="' + esc(r.name) + '" title="' +
+      (r.not_working ? 'Marked not working. Click to mark it working again.' : 'Mark as not working (wrong scene, dead link…)') + '">' +
+      (r.not_working ? 'working again' : 'not working') + '</button></td></tr>').join('');
+  }
+  $('#qPrev').disabled = fOffset === 0; $('#qNext').disabled = fOffset + LIMIT >= d.total;
+}
+['#qText', '#qCodes'].forEach((s) => $(s).addEventListener('input', filesSoon));
+$('#qRx').addEventListener('input', () => { if ($('#qRx').value.trim() && !$('#qRxOn').checked) $('#qRxOn').checked = true; filesSoon(); });
+['#qType', '#qNw', '#qGroup', '#qRxOn'].forEach((s) => $(s).addEventListener('change', () => { fOffset = 0; loadFiles(); }));
+$('#qCopy').onclick = async () => {
+  if (!lastFilesQuery) return;
+  const q = new URLSearchParams(lastFilesQuery);
+  q.set('links', '1'); q.delete('group'); q.delete('limit'); q.delete('offset');
+  const text = await api('/api/files?' + q);
+  const lines = text ? text.trim().split('\n') : [];
+  const n = lines.length;
+  if (!n) { $('#qCopyMsg').textContent = 'Nothing to copy.'; return; }
+  if (n > 50000 && !confirm(fmtN(n) + ' links is a lot for the clipboard. Continue?')) return;
+  await navigator.clipboard.writeText(text);
+  $('#qCopyMsg').textContent = 'Copied ' + fmtN(n) + ' link(s).';
+};
+$('#filesBody').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-nw]');
+  if (!b) return;
+  b.disabled = true;
+  await api('/api/files/notworking', { method: 'POST', body: { id: b.dataset.nw, on: b.dataset.on === '1', name: b.dataset.name } });
+  loadFiles();
+});
+$('#filesHead').addEventListener('click', (e) => {
+  const key = (e.target.closest('th[data-sort]') || {}).dataset?.sort;
+  if (!key) return;
+  fSort = fSort.key === key ? { key, dir: fSort.dir === 'asc' ? 'desc' : 'asc' }
+    : { key, dir: key === 'seen' || key === 'size' || key === 'files' ? 'desc' : 'asc' };   // numbers and dates: biggest first
+  localStorage.rgSort = JSON.stringify(fSort);
+  fOffset = 0; loadFiles();
+});
+$('#qPrev').onclick = () => { fOffset = Math.max(0, fOffset - LIMIT); loadFiles(); };
+$('#qNext').onclick = () => { fOffset += LIMIT; loadFiles(); };
+
+// ---------------------------------------------------------------- probe (folders spotted while browsing)
+let spTimer;
+const monthOf = (iso) => iso ? new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short' }) : '';
+function spStatus(s) {
+  if (s.known) return '<span class="badge" title="' + esc(s.known.relpath) + '">' + (s.known.skip ? 'skipped' : s.known.is_root ? 'watched' : 'under a watched folder') + '</span>';
+  const p = s.probe;
+  if (s.state === 'ignored') return '<span class="badge">ignored</span>';
+  if (!p) return '<span class="muted">not probed</span>';
+  if (p.status === 'gone') return '<span class="badge berr">gone (404)</span>';
+  if (p.status === 'odd') return '<span class="badge bwarn" title="' + esc(p.note || '') + '">not a listing</span>';
+  return '';
+}
+async function loadSpotted() {
+  const d = await api('/api/spotted');
+  const show = $('#spShow').value;
+  const items = d.items.filter((s) => show === 'all' || (show === 'ignored' ? s.state === 'ignored' && !s.known
+    : show === 'known' ? s.known : !s.known && s.state !== 'ignored'));
+  const est = (s) => s.probe && s.probe.status === 'ok' ? s.probe.est_new_scenes : -1;
+  items.sort((a, b) => est(b) - est(a) || (b.added || '').localeCompare(a.added || ''));   // most new scenes first, then not probed
+  const toProbe = d.items.filter((s) => !s.probe && !s.known && s.state !== 'ignored').length;
+  $('#spProbe').textContent = 'Probe new folders (' + fmtN(toProbe) + ')';
+  $('#spProbe').disabled = !toProbe || d.running;
+  $('#spStop').disabled = !(d.running && d.kind === 'probe');
+  $('#spCount').textContent = fmtN(items.length) + ' of ' + fmtN(d.items.length) + ' folder(s)';
+  $('#spBody').innerHTML = items.map((s) => {
+    const p = s.probe && s.probe.status === 'ok' ? s.probe : null;
+    const host = s.seen_on ? (s.seen_on.match(/^https?:\/\/([^/]+)/) || [])[1] || s.seen_on : '';
+    const tip = p ? 'Sample: ' + p.sample_files + ' file(s) of ' + p.total + ' item(s), ' + p.jav_files + ' JAV file(s), ' + p.scenes + ' scene(s)' +
+      (p.subfolders ? '\nSubfolders: ' + p.subfolder_names.join(', ') + (p.subfolders > p.subfolder_names.length ? '…' : '') : '') +
+      (p.new_codes.length ? '\nNew: ' + p.new_codes.join(' ') : '') : '';
+    return '<tr title="' + esc(tip) + '"><td class="wrap"><a href="' + esc(s.url) + '" target="_blank" rel="noreferrer">' + esc(s.name) + '</a> ' + spStatus(s) + '</td>' +
+      '<td class="num">' + (p ? fmtN(p.total) + (p.subfolders ? ' <span class="muted">(' + p.subfolders + ' sub)</span>' : '') : '') + '</td>' +
+      '<td class="num">' + (p ? '<b>' + fmtN(p.new_scenes) + '</b> <span class="muted">/ ' + fmtN(p.scenes) + '</span>' : '') + '</td>' +
+      '<td class="num">' + (p ? fmtN(p.est_new_scenes) : '') + '</td>' +
+      '<td class="wrap">' + (p ? esc(p.new_prefixes.join(' ')) : '') + '</td>' +
+      '<td>' + (p ? (p.newest_at ? '~' + esc(monthOf(p.newest_at)) : '<span class="muted" title="big folder: the site does not sort it">—</span>') : '') + '</td>' +
+      '<td>' + (s.seen_on ? '<a href="' + esc(s.seen_on) + '" target="_blank" rel="noreferrer" title="' + esc(s.seen_on) + '">' + esc(host) + '</a>' : '') + '</td>' +
+      '<td>' + (s.added ? ago(s.added) : '') + '</td>' +
+      '<td>' + (s.known ? '' : '<button class="b s" data-sp="watch" data-id="' + esc(s.id) + '" title="Add as a root folder: the next crawl reads it">Watch</button> ') +
+        (s.known ? '' : '<button class="b s" data-sp="' + (s.state === 'ignored' ? 'unignore' : 'ignore') + '" data-id="' + esc(s.id) + '">' + (s.state === 'ignored' ? 'Unignore' : 'Ignore') + '</button> ') +
+        (s.known || s.state === 'ignored' || !s.probe ? '' : '<button class="b s" data-sp="reprobe" data-id="' + esc(s.id) + '">Probe again</button> ') +
+        '<button class="b s" data-sp="remove" data-id="' + esc(s.id) + '" title="Remove from this list">✖</button></td></tr>';
+  }).join('') || '<tr><td colspan="9" class="muted">Nothing here. Paste folder links above.</td></tr>';
+  const c = await api('/api/crawl');
+  const g = c.progress;
+  $('#spRun').textContent = c.running && c.kind === 'probe' && g ? g.phase + (g.current ? ' · ' + g.current : '') + ' · ' + fmtN(g.requests) + ' request(s)'
+    : c.running ? 'a crawl is running: probe when it ends' : c.kind === 'probe' && c.result ? 'last probe: ' + c.result.status : '';
+  clearTimeout(spTimer);
+  if (c.running && tab === 'probe') spTimer = setTimeout(loadSpotted, 2000);
+}
+$('#spAdd').onclick = async () => {
+  const text = $('#spPaste').value;
+  if (!text.trim()) return;
+  const d = await api('/api/spotted/add', { method: 'POST', body: { text } });
+  $('#spAddMsg').textContent = fmtN(d.found) + ' folder link(s) found, ' + fmtN(d.added) + ' new.';
+  if (d.found) $('#spPaste').value = '';
+  loadSpotted();
+};
+$('#spProbe').onclick = async () => { await api('/api/spotted/probe', { method: 'POST', body: {} }); loadSpotted(); };
+$('#spStop').onclick = async () => { await api('/api/crawl/stop', { method: 'POST' }); loadSpotted(); };
+$('#spShow').addEventListener('change', loadSpotted);
+$('#spBody').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-sp]');
+  if (!b) return;
+  const id = b.dataset.id, action = b.dataset.sp;
+  if (action === 'watch' && !confirm('Add this folder as a root? The next crawl reads all of it.')) return;
+  b.disabled = true;
+  if (action === 'reprobe') await api('/api/spotted/probe', { method: 'POST', body: { ids: [id] } });
+  else await api('/api/spotted/set', { method: 'POST', body: { id, action } });
+  loadSpotted();
+});
+
+// ---------------------------------------------------------------- crawl
+const SETTING_HELP = {
+  delay_min_ms: 'Random pause between requests: min (ms)', delay_max_ms: 'Random pause between requests: max (ms)',
+  default_interval_hours: 'Need update / roots: check every (h)',
+  container_interval_hours: 'Auto subfolders holding subfolders: check every (h), empty = once',
+  block_cooldown_hours: 'Pause after a block sign (h)', small_folder_max_pages: 'Read folders in full up to (pages)',
+  tail_stop_pages: 'Big folders: stop after N pages with nothing new', jav_min_video_mb: 'Minimum video size (MB)',
+  video_extensions: 'Video extensions', archive_extensions: 'Archive extensions (count as JAV with a code)',
+  ignored_prefixes: 'Not scene codes (prefixes)', no_jav_skips_subfolders: 'Auto: skip unread subfolders of a folder with big videos but no JAV (true/false)',
+  static_after_days: 'Auto roots: Rarely when the newest file below is older than (days), 0 = off',
+  uploads_per_day: 'Site uploads per day (dates newer than the last known point)',
+  max_lookups_per_run: 'Newest-file lookups per run (file pages)',
+  rare_check_days: 'Rarely (static or No JAV roots): check every (days)',
+};
+let pollTimer;
+function setCrawlState(running, paused) {
+  $('#crawlState').innerHTML = (running ? '<span class="badge bwarn">crawl running</span>' : '') +
+    (paused && Date.parse(paused) > Date.now() ? '<span class="badge berr" title="after a block sign">paused until ' + esc(new Date(paused).toLocaleString()) + '</span>' : '');
+}
+async function loadCrawl() {
+  const [c, s, r] = await Promise.all([api('/api/crawl'), api('/api/settings'), api('/api/runs')]);
+  showLog(c);
+  setCrawlState(c.running, s.paused_until);
+  $('#pauseMsg').innerHTML = s.paused_until && Date.parse(s.paused_until) > Date.now()
+    ? '<span class="badge berr">paused until ' + esc(new Date(s.paused_until).toLocaleString()) + '</span> <button class="b s" id="clearPause">clear pause</button>' : '';
+  if ($('#clearPause')) $('#clearPause').onclick = async () => { await api('/api/pause/clear', { method: 'POST' }); loadCrawl(); };
+  $('#runsBody').innerHTML = r.items.map((x) => '<tr><td>' + ago(x.started) + '</td><td>' + (x.ended ? ago(x.ended) : '') + '</td><td>' + esc(x.status) +
+    '</td><td class="num">' + fmtN(x.requests) + '</td><td class="num">' + (x.date_requests == null ? '<span class="muted">—</span>' : fmtN(x.date_requests)) + '</td><td class="num">' + fmtN(x.new_files) + '</td><td class="num">' + fmtN(x.new_jav) +
+    '</td><td class="wrap">' + esc((x.warnings || []).join(' | ')) + '</td></tr>').join('') || '<tr><td colspan="8" class="muted">No run yet.</td></tr>';
+}
+// ---------------------------------------------------------------- settings
+async function loadSettings() {
+  const [s, t] = await Promise.all([api('/api/settings'), api('/api/tree')]);
+  setCrawlState(t.crawl_running, s.paused_until);
+  $('#settingsGrid').innerHTML = Object.keys(SETTING_HELP).map((k) => '<label for="s_' + k + '">' + esc(SETTING_HELP[k]) + '</label><input type="text" id="s_' + k +
+    '" data-set="' + k + '" value="' + esc(s.settings[k] ?? '') + '">').join('');
+  $('#dataDir').innerHTML = 'Data folder: <code>' + esc(t.data_dir) + '</code> (config.json, folders.json, files/*.jsonl, not_working.txt, runs.jsonl). Logs: out/logs.';
+}
+function fmtDur(s) {
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = s % 60;
+  return (h ? h + ' h ' : '') + (h || m ? m + ' min ' : '') + (h ? '' : sec + ' s');
+}
+function showProgress(c) {
+  const el = $('#progress'), g = c.progress;
+  if (!g) { el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  const perMin = g.elapsed_s > 0 ? g.requests / (g.elapsed_s / 60) : 0;
+  const capped = !!g.max_requests;
+  const left = capped && perMin > 0 ? (g.max_requests - g.requests) / perMin * 60 : null;
+  const pct = capped ? Math.min(100, 100 * g.requests / g.max_requests) : 0;
+  const st = (label, v, title) => '<span' + (title ? ' title="' + esc(title) + '"' : '') + '>' + label + ' <b>' + fmtN(v) + '</b></span>';
+  el.innerHTML = '<div class="now"><b>' + esc(g.phase) + '</b>' + (g.current ? ' · <span class="muted">' + esc(g.current) + '</span>' : '') + '</div>' +
+    (capped ? '<div class="bar2" title="requests used out of the limit you gave this run"><div style="width:' + pct.toFixed(1) + '%"></div></div>' : '') +
+    '<div class="stats">' +
+      '<span>Requests <b>' + fmtN(g.requests) + (capped ? ' / ' + fmtN(g.max_requests) : '') + '</b></span>' +
+      '<span>Pace <b>' + perMin.toFixed(1) + '/min</b></span>' +
+      '<span>Elapsed <b>' + fmtDur(g.elapsed_s) + '</b></span>' +
+      (c.running && left !== null ? '<span title="until the limit you gave this run, at the current pace (the run can end sooner)">Limit in <b>~' + fmtDur(left) + '</b></span>' : '') +
+      st('Folders read', g.folders_read) + st('New subfolders', g.new_folders) +
+      st('Files listed', g.rows_seen, 'rows read on the pages, known or not') + st('New files', g.new_files) + st('New JAV', g.new_jav) +
+      st('Date lookups', g.lookups) + st('Full scans queued', g.full_queue) +
+      (g.warnings ? st('Warnings', g.warnings) : '') + (g.errors ? st('Errors', g.errors) : '') +
+    '</div>';
+  if (c.running) $('#crawlState').innerHTML = '<span class="badge bwarn">crawl running · ' + fmtN(g.requests) + ' req · ' + fmtN(g.new_files) + ' new</span>';
+}
+function showLog(c) {
+  showProgress(c);
+  const el = $('#log'), atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 5;
+  el.textContent = c.lines.join('\n') || (c.running ? 'Starting…' : 'No crawl started from this window yet. Runs from the nightly script log to out/logs.');
+  if (atEnd) el.scrollTop = el.scrollHeight;
+  $('#runMsg').textContent = c.running ? 'running…' : c.result ? 'last: ' + c.result.status : '';
+  clearTimeout(pollTimer);
+  if (c.running) pollTimer = setTimeout(async () => { const n = await api('/api/crawl'); showLog(n); if (!n.running) loadCrawl(); }, 1000);
+}
+$('#runBtn').onclick = async () => showLog(await api('/api/crawl', { method: 'POST', body: { max_requests: parseInt($('#runMax').value, 10) || null } }));
+$('#stopBtn').onclick = async () => { await api('/api/crawl/stop', { method: 'POST' }); $('#runMsg').textContent = 'stopping after the current request…'; };
+$('#saveSettings').onclick = async () => {
+  const body = {}; document.querySelectorAll('[data-set]').forEach((i) => body[i.dataset.set] = i.value.trim());
+  await api('/api/settings', { method: 'POST', body }); $('#setMsg').textContent = 'Saved. Use "Re-analyse" if you changed the JAV rule.';
+};
+$('#analyseBtn').onclick = async () => {
+  $('#setMsg').textContent = 're-analysing…';
+  const d = await api('/api/analyse', { method: 'POST' }); $('#setMsg').textContent = fmtN(d.files) + ' file(s) re-analysed.';
+};
+
+// ---------------------------------------------------------------- remembered fields (this browser only)
+// Search fields and filters are kept in localStorage, so they are back after a restart or a reload.
+const KEEP = ['#spShow', '#qText', '#qCodes', '#qRx', '#qRxOn', '#qType', '#qNw', '#qGroup',
+  '#fFilter', '#fAnalysis', '#fNew', '#fHideSkip'];
+const kept = JSON.parse(localStorage.rgFields || '{}');
+KEEP.forEach((sel) => {
+  const el = $(sel);
+  if (!el) return;
+  if (sel in kept) { if (el.type === 'checkbox') el.checked = !!kept[sel]; else el.value = kept[sel]; }
+  const save = () => { kept[sel] = el.type === 'checkbox' ? el.checked : el.value; localStorage.rgFields = JSON.stringify(kept); };
+  el.addEventListener('input', save);
+  el.addEventListener('change', save);
+});
+
+showTab(tab);
+</script>
+</body>
+</html>

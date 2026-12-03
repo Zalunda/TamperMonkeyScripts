@@ -184,6 +184,64 @@
   const removeWanted = (url) => { const w = getWanted(); delete w[normUrl(url)]; GM_setValue(WANT, w); };
   const isWanted = (url) => !!getWanted()[normUrl(url)];
 
+  // Rapidgator folders spotted on these pages, for rgwatch's Probe tab: { folder id: {url, name, first, page} }.
+  // Every folder link the download-link scan finds (scene pages: the page itself and the javlibrary comments) is
+  // kept; copy the list from the toolbar ("📁 Folders"). Nothing is sent anywhere.
+  const SPOT = 'spottedFolders';
+  const FOLDER_RE = /(?:https?:\/\/)?(?:www\.)?(?:rapidgator\.net|rg\.to)\/folder\/(\d+)\/([^\s"'<>?#\[\]]+?\.html)/gi;
+  // { folder id: {url, name, first, page, removed} }: removed from the list (✖ / Clear). Never added again, but still
+  // remembered: "Copy all known" includes them.
+  const SPOT_GONE = 'spottedFoldersRemoved';
+  const getSpotted = () => GM_getValue(SPOT, {});
+  const getRemovedSpotted = () => Object.values(GM_getValue(SPOT_GONE, {})).filter((it) => it && it.url);
+  const spottedHere = new Set();                  // folder ids already handled on this page
+  function removeSpotted(ids) {
+    const all = getSpotted(), gone = GM_getValue(SPOT_GONE, {}), now = new Date().toISOString();
+    ids.forEach((id) => { gone[id] = Object.assign({}, all[id], { removed: now }); delete all[id]; });
+    GM_setValue(SPOT_GONE, gone);
+    GM_setValue(SPOT, all);
+  }
+  // Saves the folder links found in `text`; returns the ids that were not in the list yet.
+  function spotFolders(text) {
+    const found = new Map();
+    FOLDER_RE.lastIndex = 0;
+    let m;
+    while ((m = FOLDER_RE.exec(text || ''))) {
+      if (spottedHere.has(m[1])) continue;
+      spottedHere.add(m[1]);
+      let name = m[2];
+      try { name = decodeURIComponent(name); } catch (e) { /* keep it encoded */ }
+      found.set(m[1], { url: 'https://rapidgator.net/folder/' + m[1] + '/' + m[2], name: name.replace(/\.html$/i, '') });
+    }
+    const added = new Set();
+    if (!found.size) return added;
+    const all = getSpotted(), gone = GM_getValue(SPOT_GONE, {}), now = new Date().toISOString();   // read fresh: other tabs write too
+    for (const [id, f] of found) {
+      if (!all[id] && !gone[id]) { all[id] = { url: f.url, name: f.name, first: now, page: location.href }; added.add(id); }
+    }
+    if (added.size) GM_setValue(SPOT, all);
+    return added;
+  }
+  // One line per folder: URL <tab> date first seen <tab> page it was seen on (what rgwatch's Probe tab reads).
+  const spottedLines = (list) => list.map((it) => it.url + '\t' + (it.first || '').slice(0, 10) + '\t' + (it.page || '')).join('\r\n') + '\r\n';
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* fall back below */ }
+    const t = document.createElement('textarea');
+    t.value = text; t.style.cssText = 'position:fixed;left:-9999px;top:0';
+    document.body.appendChild(t); t.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { /* ignore */ }
+    t.remove();
+    return ok;
+  }
+  // Copies the folders listed, or (allKnown) also the ones removed from the list. Returns the number copied, -1 if the copy failed.
+  async function copySpotted(allKnown) {
+    const list = Object.values(getSpotted()).concat(allKnown ? getRemovedSpotted() : [])
+      .sort((a, b) => (a.first || '').localeCompare(b.first || ''));
+    if (!list.length) return 0;
+    return (await copyText(spottedLines(list))) ? list.length : -1;
+  }
+
   // Seen scenes are stored under the normalised key ("vrkm-1941"). Older versions stored the
   // code as written ("vrkm-01941"): rewrite those once so every lookup agrees.
   function migrateOpened() {
@@ -613,6 +671,59 @@
     return { el: wrap, render };
   }
 
+  // ----------------------- spotted Rapidgator folders UI -----------------------
+  function spottedPanel() {
+    const wrap = mk('div');
+    const MAX_ROWS = 300;
+    function render() {
+      wrap.textContent = '';
+      const list = Object.values(getSpotted()).sort((a, b) => b.first.localeCompare(a.first));   // newest first
+      const removed = getRemovedSpotted().length;
+      wrap.appendChild(mk('div', 'font-weight:bold;margin-bottom:4px', '📁 Rapidgator folders (' + list.length + ')'));
+      wrap.appendChild(mk('div', 'font-size:12px;color:#aaa;margin-bottom:6px',
+        'Folder links seen on these pages. Copy them and paste them in rgwatch → Probe, which tells which ones have scenes you don\'t have yet.'));
+      const msg = mk('div', 'font-size:12px;color:#6e6;margin-bottom:4px');
+      const copyBtn = (label, allKnown, n, title) => {
+        const b = mk('button', BTN + 'background:#2a6f97', label + ' (' + n + ')');
+        b.title = title;
+        b.disabled = !n;
+        b.addEventListener('click', async () => {
+          const r = await copySpotted(allKnown);
+          msg.textContent = r > 0 ? '✔ Copied ' + r + ' folder link(s).' : r < 0 ? 'Copy failed.' : 'Nothing to copy.';
+        });
+        return b;
+      };
+      const clear = mk('button', BTN + 'background:#a44', 'Clear');
+      clear.title = 'Empty the list. These folders are not added again when seen later ("Copy all known" still has them).';
+      clear.disabled = !list.length;
+      clear.addEventListener('click', () => {
+        if (!confirm('Remove the ' + list.length + ' folder(s) from the list? They will not be added again.')) return;
+        removeSpotted(Object.keys(getSpotted())); render();
+      });
+      wrap.append(copyBtn('Copy', false, list.length, 'The folders listed below'),
+                  copyBtn('Copy all known', true, list.length + removed, 'The folders listed below and the ' + removed + ' you removed from the list'),
+                  clear, msg);
+      list.slice(0, MAX_ROWS).forEach((it) => {
+        const row = mk('div', 'display:flex;gap:6px;align-items:center;margin:3px 0');
+        const a = mk('a', 'flex:1;font-size:13px;color:#9cf;text-decoration:none;overflow-wrap:anywhere', it.name);
+        a.href = it.url; a.target = '_blank'; a.rel = 'noopener'; a.title = it.url;
+        let host = '';
+        try { host = new URL(it.page).hostname.replace(/^www\./, ''); } catch (e) { /* no page */ }
+        const src = mk('a', 'font-size:11px;color:#aaa;text-decoration:none', host);
+        if (it.page) { src.href = it.page; src.target = '_blank'; src.rel = 'noopener'; src.title = 'Seen on ' + it.page + ' (' + it.first.slice(0, 10) + ')'; }
+        const x = mk('button', 'padding:0 6px;font:12px Arial,sans-serif;cursor:pointer;border:1px solid #888;' +
+          'border-radius:3px;background:#a44;color:#fff', '✖');
+        x.title = 'Remove from the list (not added again when seen later)';
+        x.addEventListener('click', () => { const all = getSpotted(); removeSpotted(Object.keys(all).filter((k) => all[k].url === it.url)); render(); });
+        row.append(a, src, x);
+        wrap.appendChild(row);
+      });
+      if (list.length > MAX_ROWS) wrap.appendChild(mk('div', 'font-size:12px;color:#aaa', '… and ' + (list.length - MAX_ROWS) + ' older (Copy includes them).'));
+    }
+    render();
+    return { el: wrap, render };
+  }
+
   // --------------------- toolbar (every list page, position is a setting) ---------------------
   // Returns the buttons; callers attach behaviour to openAll / hide.
   function makeToolbar(withNext) {
@@ -633,15 +744,25 @@
     const openNext = withNext && nextCount ? bb('Open next ' + nextCount, '#2a8', 'Opens the next ' + nextCount + ' unseen scenes, following the next pages if needed') : null;
     const hide = bb('', '#3582f7');
     const wanted = bb('★ Wanted', '#c80', 'Scenes marked "I want"');
+    const spotted = bb('📁 Folders', '#2a6f97', 'Rapidgator folder links seen on these pages, to paste in rgwatch → Probe');
     const gear = bb('⚙', '#555', 'Settings (qBittorrent, ignored prefixes, toolbar position…)');
-    bar.append(openAll, ...(openNext ? [openNext] : []), hide, wanted, gear);
+    bar.append(openAll, ...(openNext ? [openNext] : []), hide, wanted, spotted, gear);
     const below = mk('div', 'display:flex;flex-direction:column;align-items:' + side + ';gap:4px');
     col.append(bar, below);
     root.appendChild(col);
 
-    let gearPanel = null, wantPanel = null, wp = null;
+    let gearPanel = null, wantPanel = null, wp = null, spotPanel = null, sp = null;
     const label = () => { wanted.textContent = '★ Wanted (' + Object.keys(getWanted()).length + ')'; };
     label();
+    const spotLabel = () => { spotted.textContent = '📁 Folders (' + Object.keys(getSpotted()).length + ')'; };
+    spotLabel();
+    spotted.addEventListener('click', () => {
+      if (spotPanel) { spotPanel.remove(); spotPanel = null; sp = null; return; }
+      sp = spottedPanel();
+      spotPanel = mk('div', PANEL);
+      spotPanel.appendChild(sp.el);
+      below.appendChild(spotPanel);
+    });
     gear.addEventListener('click', () => {
       if (gearPanel) { gearPanel.remove(); gearPanel = null; return; }
       gearPanel = mk('div', PANEL);
@@ -658,6 +779,7 @@
     });
     if (typeof GM_addValueChangeListener === 'function') {
       GM_addValueChangeListener(WANT, () => { label(); if (wp) wp.render(); });
+      GM_addValueChangeListener(SPOT, () => { spotLabel(); if (sp) sp.render(); });
     }
     document.body.appendChild(host);
     return { openAll, openNext, hide };
@@ -1051,6 +1173,7 @@
         try { const h = new URL(u).hostname.toLowerCase(); return hosts.some((d) => h === d || h.endsWith('.' + d)); }
         catch (e) { return false; }
       }));
+      spotFolders(files.join('\n'));                               // Rapidgator folders also go to the "📁 Folders" list
       return { magnet, torrent: torrentM ? clean(torrentM[0]) : null, files };
     };
 
