@@ -184,6 +184,15 @@
     GM_setValue(WANT, w);
   };
   const removeWanted = (url) => { const w = getWanted(); delete w[normUrl(url)]; GM_setValue(WANT, w); };
+  // Replaces the link of a wanted scene (e.g. by its javlibrary page), keeping its code and the date it was added.
+  const replaceWanted = (oldUrl, newUrl) => {
+    const w = getWanted(), old = w[normUrl(oldUrl)];
+    delete w[normUrl(oldUrl)];
+    const k = normUrl(newUrl);
+    w[k] = { url: newUrl.replace(/#.*$/, ''), code: (old && old.code) || codeIn(newUrl) || (w[k] && w[k].code) || '',
+             t: (old && old.t) || (w[k] && w[k].t) || Date.now() };
+    GM_setValue(WANT, w);
+  };
   const isWanted = (url) => !!getWanted()[normUrl(url)];
 
   // Rapidgator folders spotted on these pages: { folder id: {url, name, first, page} }.
@@ -479,6 +488,7 @@
     const dlyWrap = mk('label', 'display:block;margin:6px 0;font-size:12px', 'Delay between requests to the same site (ms) ');
     const dlyIn = mk('input', inStyle);
     dlyIn.type = 'number'; dlyIn.min = '0'; dlyIn.max = '60000'; dlyIn.step = '100'; dlyIn.value = String(getDelay());
+    dlyWrap.title = 'Also the wait between two tabs of the wanted list "Open all"';
     dlyWrap.appendChild(dlyIn);
 
     // --- Seen scenes: export / import ---
@@ -567,10 +577,27 @@
   // Last "Check sukebei" results (this tab only): { scene key: { n, open } or { err } }
   const sukeRes = {};
   let sukeMsg = '', sukeBusy = false;
+  let openAllLeft = 0; // wanted "Open all" in progress (this tab): tabs still to open
+  // Opens the URLs in background tabs, one at a time with the "Delay between requests" setting between two tabs.
+  async function openWantedSlowly(urls, onProgress) {
+    if (openAllLeft) return;
+    // new tabs are inserted right after this one: open in reverse to keep list order left-to-right
+    const todo = urls.slice().reverse();
+    openAllLeft = todo.length;
+    try {
+      for (let i = 0; i < todo.length; i++) {
+        if (i) await new Promise((res) => setTimeout(res, getDelay()));
+        openBg(todo[i]);
+        openAllLeft = todo.length - i - 1;
+        onProgress();
+      }
+    } finally { openAllLeft = 0; onProgress(); }
+  }
   function wantedPanel() {
     const wrap = mk('div');
     let carry = null; // { msg, input, good } shown in the "Add a scene number" form after the next render()
     let sukeStatus = null; // the "Check sukebei" status line of the current render()
+    let refreshOpenAll = null; // updates the "Open all" button of the current render()
     const keyOf = (code) => { const m = LCODE_RE.exec(code || ''); return m ? normKey(m[1], m[2]) : null; };
     // Searches every wanted scene on sukebei (PARALLEL at a time, with the request delay) and opens, for each
     // scene that has torrents, its torrent page (one match) or the search results (several).
@@ -608,6 +635,7 @@
     }
     function render() {
       wrap.textContent = '';
+      refreshOpenAll = null;
       const labelOf = (it) => it.code || codeIn(it.title) || codeIn(it.url) || it.url;
       const list = Object.values(getWanted())
         .sort((a, b) => labelOf(a).localeCompare(labelOf(b), undefined, { numeric: true, sensitivity: 'base' }) || a.t - b.t);
@@ -623,6 +651,35 @@
           'border-radius:3px;background:#a44;color:#fff', '✖');
         x.title = 'Remove from the list';
         x.addEventListener('click', () => { removeWanted(it.url); render(); });
+        // ✎: replace the link in place (only this row changes: a full render() would clear the forms below)
+        const ed = mk('button', 'padding:0 6px;font:12px Arial,sans-serif;cursor:pointer;border:1px solid #888;' +
+          'border-radius:3px;background:#555;color:#fff', '✎');
+        ed.title = 'Replace the link (e.g. by the javlibrary page)';
+        ed.addEventListener('click', () => {
+          const view = Array.from(row.childNodes);
+          const inp = mk('input', 'flex:1;min-width:0;padding:2px 4px;font:12px Arial,sans-serif;background:#fff;color:#000;' +
+            'border:1px solid #888;border-radius:3px');
+          inp.type = 'text'; inp.value = it.url; inp.title = 'New address for ' + labelOf(it);
+          const ok = mk('button', 'padding:0 6px;font:12px Arial,sans-serif;cursor:pointer;border:1px solid #888;' +
+            'border-radius:3px;background:#2a8;color:#fff', '✔');
+          ok.title = 'Save the new link';
+          const no = mk('button', 'padding:0 6px;font:12px Arial,sans-serif;cursor:pointer;border:1px solid #888;' +
+            'border-radius:3px;background:#555;color:#fff', '↩');
+          no.title = 'Cancel';
+          const cancel = () => { row.textContent = ''; row.append(...view); };
+          const save = () => {
+            const u = inp.value.trim();
+            if (!/^https?:\/\//.test(u)) { inp.style.borderColor = '#f66'; inp.title = 'Address must start with http:// or https://'; return; }
+            if (normUrl(u) !== normUrl(it.url)) replaceWanted(it.url, u);
+            render();
+          };
+          ok.addEventListener('click', save);
+          no.addEventListener('click', cancel);
+          inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') save(); else if (ev.key === 'Escape') cancel(); });
+          row.textContent = '';
+          row.append(inp, ok, no);
+          inp.focus(); inp.select();
+        });
         row.append(a);
         // result of the last "Check sukebei": ✔ N (link to the torrent / search page), ✗ none, ! error
         const res = sukeRes[keyOf(labelOf(it))];
@@ -634,16 +691,18 @@
           if (res.n) { b.href = res.open; b.target = '_blank'; b.rel = 'noopener'; }
           row.append(b);
         }
-        row.append(x);
+        row.append(ed, x);
         wrap.appendChild(row);
       });
       if (list.length) {
-        const all = mk('button', BTN + 'background:#c80;margin-top:6px', 'Open all (' + list.length + ')');
-        all.title = 'Opens every link in background tabs. On each page, "I want" keeps it in the list, "Close" removes it.';
-        all.addEventListener('click', () => {
-          // new tabs are inserted right after this one: open in reverse to keep list order left-to-right
-          list.slice().reverse().forEach((it) => openBg(it.url));
-        });
+        const allLabel = () => openAllLeft ? 'Opening… (' + openAllLeft + ' left)' : 'Open all (' + list.length + ')';
+        const all = mk('button', BTN + 'background:#c80;margin-top:6px', allLabel());
+        all.title = 'Opens every link in background tabs, waiting the "Delay between requests" setting (' + getDelay() +
+                    ' ms) between two tabs. On each page, "I want" keeps it in the list, "Close" removes it.';
+        all.disabled = !!openAllLeft;
+        // progress only touches the button: a full render() would clear what is typed in the forms below
+        refreshOpenAll = () => { all.textContent = allLabel(); all.disabled = !!openAllLeft; };
+        all.addEventListener('click', () => openWantedSlowly(list.map((it) => it.url), () => refreshOpenAll && refreshOpenAll()));
         wrap.appendChild(all);
         const sk = mk('button', BTN + 'background:#3582f7;margin-top:6px', sukeBusy ? '🔍 Checking…' : '🔍 Check sukebei');
         sk.title = 'Searches every wanted scene on sukebei and opens a tab for each one that has a torrent ' +
