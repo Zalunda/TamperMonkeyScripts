@@ -1,10 +1,14 @@
 // ==UserScript==
 // @name         JAV Scene Triage
 // @namespace    zalunda.specializedbrowser
-// @version      1.0
-// @description  Go through sukebei and JAV listing sites without seeing a scene twice: finds each scene's description page, remembers seen scenes across sites, opens all unseen scenes, keeps a wanted list, and sends torrents to qBittorrent.
+// @version      1.4
+// @description  Go through sukebei, filehostcrawler's Rapidgator files and JAV listing sites without seeing a scene twice: finds each scene's description page, remembers seen scenes across sites, opens all unseen scenes, keeps a wanted list and a not-interested list (sent to filehostcrawler), can show VR scenes only, sends torrents to qBittorrent and copies Rapidgator links.
 // @match        https://sukebei.nyaa.si/*
 // @match        https://nyaa.si/*
+// filehostcrawler web UI, at any address on its default port (the script also checks the page title).
+// Another port: add it as a "User include" in this script's Tampermonkey settings.
+// @include      http://*:8765/*
+// @include      https://*:8765/*
 // Destination sites (keep in sync with SITES below):
 // @match        *://*.jvrlibrary.com/*
 // @match        *://*.javdatabase.com/*
@@ -108,9 +112,14 @@
   const NF = 'notFoundScenes';  // { code: timestamp } = probed, no site had it
   const getNF = () => GM_getValue(NF, {});
   const setNF = (code, on) => { const o = getNF(); if (on) o[code] = Date.now(); else delete o[code]; GM_setValue(NF, o); };
+  // Merged with what is already saved for that code: sukebei adds the torrent / magnet, filehostcrawler the
+  // Rapidgator files (`files`), and one doesn't wipe the other.
   const saveLinks = (code, info) => {
     const l = GM_getValue(LINKS, {});
-    l[code] = Object.assign({ t: Date.now() }, info);
+    const merged = Object.assign({}, l[code]);
+    Object.keys(info).forEach((k) => { if (info[k] != null) merged[k] = info[k]; });
+    merged.t = Date.now();
+    l[code] = merged;
     Object.keys(l).sort((a, b) => l[b].t - l[a].t).slice(200).forEach((k) => delete l[k]);
     GM_setValue(LINKS, l);
   };
@@ -127,6 +136,11 @@
   const DLH = 'downloadHosts';
   const parseHosts = (text) => text.split(/[\s,;]+/).map((x) => x.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '')).filter(Boolean);
   const getDlHosts = () => { const v = GM_getValue(DLH, null); return Array.isArray(v) ? v : DEFAULT_DL_HOSTS; };
+
+  // filehostcrawler address ("http://myserver:8765"): scene pages ask it for the scene's Rapidgator files.
+  // Saved by itself the first time its page is opened (null = never set); '' = turned off in the "⚙" form.
+  const FHC = 'fhcAddress';
+  const getFhc = () => String(GM_getValue(FHC, null) || '').trim().replace(/\/+$/, '');
 
   // "Open all unchecked" order: alphabetical by scene code (default) or page order.
   const SORT = 'sortAlpha';
@@ -173,6 +187,100 @@
   const LCODE_RE = /\b((?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{2,10})-(\d{2,10})\b/;
   const normKey = (prefix, num) => prefix.toLowerCase() + '-' + parseInt(num, 10);
 
+  // Not interested ("✖ Not interested" on a scene page): { scene key ("dsvr-949"): timestamp }. A later "I want" or
+  // download takes the scene off it. filehostcrawler gets it (with the wanted list) when its page is opened.
+  const NI = 'notInterestedScenes';
+  const keyOfCode = (code) => { const m = LCODE_RE.exec(code || ''); return m ? normKey(m[1], m[2]) : null; };
+  const setNotInterested = (code, on) => {
+    const k = keyOfCode(code); if (!k) return;
+    const o = GM_getValue(NI, {});
+    if (on) o[k] = Date.now(); else if (k in o) delete o[k]; else return;
+    GM_setValue(NI, o);
+  };
+
+  // ------------------------------- VR only -------------------------------
+  // "VR only" (toolbar button, "⚙" form): scenes of studios known not to be VR are greyed out / hidden like seen ones
+  // and skipped by "Open all" / "Open next". A studio is known from, in this order: your own lists ("⚙" form, or the
+  // "VR? yes / no" chooser shown next to scenes of unknown studios), then filehostcrawler's list from the r18.dev
+  // database (studios with both kinds: title by title). Unknown studios stay visible, with the chooser.
+  const VRONLY = 'vrOnly';
+  const VRMINE = 'vrMine';        // { vr: ['AQUBE'], notvr: ['VRTM'] }: prefixes without leading digits, upper case
+  const VR18 = 'vrR18';           // { updated, vr: [...], notvr: [...], mixed: { prefix: [VR numbers] } } (lower case)
+  const VR18_AT = 'vrR18Fetched'; // when the list was last asked for
+  const vrOnly = () => !!GM_getValue(VRONLY, false);
+  const vrBase = (p) => String(p || '').replace(/^\d+/, '').toLowerCase();   // "3DSVR" -> "dsvr", like the database
+  const getVrMine = () => {
+    const v = GM_getValue(VRMINE, null) || {};
+    const up = (a) => uniq((Array.isArray(a) ? a : []).map((x) => vrBase(x).toUpperCase()).filter(Boolean)).sort();
+    return { vr: up(v.vr), notvr: up(v.notvr) };
+  };
+  // Records your choice for a studio ('vr', 'not' or null to forget it).
+  const setVrMine = (prefix, state) => {
+    const b = vrBase(prefix).toUpperCase(), m = getVrMine();
+    m.vr = m.vr.filter((x) => x !== b); m.notvr = m.notvr.filter((x) => x !== b);
+    if (state === 'vr') m.vr.push(b); else if (state === 'not') m.notvr.push(b);
+    GM_setValue(VRMINE, m);
+  };
+  let vrCache = null;   // the lists as Sets (the database list is ~25k studios: built once, again when a list changes)
+  const vrSets = () => {
+    if (!vrCache) {
+      const m = getVrMine(), d = GM_getValue(VR18, null) || {};
+      vrCache = { myVr: new Set(m.vr.map(vrBase)), myNot: new Set(m.notvr.map(vrBase)), vr: new Set(d.vr || []),
+                  notvr: new Set(d.notvr || []), mixed: new Map(Object.entries(d.mixed || {}).map(([k, n]) => [k, new Set(n.map(Number))])) };
+    }
+    return vrCache;
+  };
+  // registered first, so the pages' own listeners (registered later) see the new lists
+  if (typeof GM_addValueChangeListener === 'function') [VRMINE, VR18].forEach((k) => GM_addValueChangeListener(k, () => { vrCache = null; }));
+  // 'vr', 'not' or '?' (unknown studio)
+  function vrState(prefix, num) {
+    const s = vrSets(), b = vrBase(prefix);
+    if (s.myNot.has(b)) return 'not';
+    if (s.myVr.has(b)) return 'vr';
+    if (s.mixed.has(b)) return s.mixed.get(b).has(parseInt(num, 10)) ? 'vr' : 'not';
+    if (s.vr.has(b)) return 'vr';
+    if (s.notvr.has(b)) return 'not';
+    if (!s.vr.size && /vr/.test(b)) return 'vr';   // no list from filehostcrawler yet: "VR" in the code is a good sign
+    return '?';
+  }
+  const vrStateKey = (key) => { const i = (key || '').lastIndexOf('-'); return i > 0 ? vrState(key.slice(0, i), key.slice(i + 1)) : '?'; };
+  // the scene is to be left out because of "VR only"
+  const notVr = (key) => !!key && vrOnly() && vrStateKey(key) === 'not';
+  // the "VR? yes / no" chooser is shown for this scene
+  const askVr = (key) => !!key && vrOnly() && vrStateKey(key) === '?';
+  // Asks filehostcrawler (`base`) for its VR studio list, at most once a day unless `force`.
+  function fetchVr(base, force) {
+    if (!base || (!force && Date.now() - GM_getValue(VR18_AT, 0) < 24 * 3600 * 1000)) return;
+    GM_setValue(VR18_AT, Date.now());
+    GM_xmlhttpRequest({
+      method: 'GET', url: base + '/api/vr', timeout: 60000,
+      onload: (r) => {
+        if (r.status !== 200) return;
+        try {
+          const v = JSON.parse(r.responseText), old = GM_getValue(VR18, null);
+          if (v && v.updated && (!old || old.updated !== v.updated)) GM_setValue(VR18, { updated: v.updated, vr: v.vr || [], notvr: v.notvr || [], mixed: v.mixed || {} });
+        } catch (e) { /* keep the old list */ }
+      },
+    });
+  }
+  // "STUDIO VR? yes no" next to a scene of an unknown studio: records your answer for the studio.
+  function vrChooser(prefix) {
+    const b = vrBase(prefix).toUpperCase();
+    const s = document.createElement('span');
+    s.className = 'sil-vrq';
+    s.title = b + ': studio not known. Is it a VR studio? (your answer is kept in the "⚙" settings, where it can be changed)';
+    s.style.cssText = 'margin-right:6px;font:11px Arial,sans-serif;white-space:nowrap;color:#888';
+    const btn = (text, bg, state) => {
+      const a = document.createElement('a');
+      a.href = '#'; a.textContent = text;
+      a.style.cssText = 'display:inline-block;margin-left:2px;padding:0 4px;border-radius:3px;color:#fff !important;text-decoration:none;font:bold 11px Arial,sans-serif;background:' + bg;
+      a.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); setVrMine(b, state); });
+      return a;
+    };
+    s.append(b + ' VR?', btn('yes', '#2a8', 'vr'), btn('no', '#a44', 'not'));
+    return s;
+  }
+
   // Wanted list (scenes to look at later), shared by every site: { url: {url, title, t} }
   const WANT = 'wantedList';
   const normUrl = (u) => String(u).trim().replace(/#.*$/, '').replace(/\/+$/, '');
@@ -182,8 +290,20 @@
     const w = getWanted(); const k = normUrl(url);
     w[k] = { url: url.replace(/#.*$/, ''), code: code || (w[k] && w[k].code) || codeIn(url), t: (w[k] && w[k].t) || Date.now() };
     GM_setValue(WANT, w);
+    setNotInterested(w[k].code, false);
   };
   const removeWanted = (url) => { const w = getWanted(); delete w[normUrl(url)]; GM_setValue(WANT, w); };
+  // Removes every wanted entry of that scene ("SIVR-013"), whatever page it was added from.
+  const removeWantedCode = (code) => {
+    const m = LCODE_RE.exec(code || ''); if (!m) return;
+    const key = normKey(m[1], m[2]), w = getWanted();
+    let changed = false;
+    Object.keys(w).forEach((k) => {
+      const c = LCODE_RE.exec(w[k].code || codeIn(w[k].url));
+      if (c && normKey(c[1], c[2]) === key) { delete w[k]; changed = true; }
+    });
+    if (changed) GM_setValue(WANT, w);
+  };
   // Replaces the link of a wanted scene (e.g. by its javlibrary page), keeping its code and the date it was added.
   const replaceWanted = (oldUrl, newUrl) => {
     const w = getWanted(), old = w[normUrl(oldUrl)];
@@ -458,6 +578,8 @@
 
     const dlh = field('Download hosts for "Copy links" (javlibrary comments), comma-separated domains (e.g. rapidgator.net, k2s.cc)', 'text', getDlHosts().join(', '));
 
+    const fhc = field('filehostcrawler address: scene pages show its Rapidgator files (e.g. http://myserver:8765, empty = off)', 'text', getFhc());
+
     const sortWrap = mk('label', 'display:block;margin:6px 0;font-size:12px;cursor:pointer');
     const sortBox = mk('input', 'margin-right:6px;vertical-align:middle');
     sortBox.type = 'checkbox'; sortBox.checked = getSortAlpha();
@@ -490,6 +612,21 @@
     dlyIn.type = 'number'; dlyIn.min = '0'; dlyIn.max = '60000'; dlyIn.step = '100'; dlyIn.value = String(getDelay());
     dlyWrap.title = 'Also the wait between two tabs of the wanted list "Open all"';
     dlyWrap.appendChild(dlyIn);
+
+    // --- VR ---
+    const vrWrap = mk('label', 'display:block;margin:6px 0;font-size:12px;cursor:pointer');
+    const vrBox = mk('input', 'margin-right:6px;vertical-align:middle');
+    vrBox.type = 'checkbox'; vrBox.checked = vrOnly();
+    vrWrap.append(vrBox, 'VR only: grey out / hide the scenes of studios that are not VR, and skip them in "Open all" / "Open next"');
+    const vm = getVrMine();
+    const vrMy = field('VR studios (yours), comma-separated prefixes (e.g. AQUBE)', 'text', vm.vr.join(', '));
+    const vrNot = field('Not VR studios (yours), comma-separated prefixes (e.g. VRTM)', 'text', vm.notvr.join(', '));
+    const v18 = GM_getValue(VR18, null);
+    const vrInfo = mk('div', 'font-size:11px;color:#aaa;margin:2px 0 4px',
+      v18 ? 'From filehostcrawler (r18.dev database, ' + String(v18.updated || '').slice(0, 10) + '): ' + (v18.vr || []).length + ' VR studios, ' +
+            Object.keys(v18.mixed || {}).length + ' with both (title by title), ' + (v18.notvr || []).length + ' not VR. Yours come first.'
+          : 'No studio list from filehostcrawler yet (set its address above, run "Import release dates" in its Settings tab, then open its page). ' +
+            'Until then: codes with "VR" in them count as VR, the others are unknown.');
 
     // --- Seen scenes: export / import ---
     const seenMsg = mk('span', 'font-size:12px');
@@ -552,9 +689,15 @@
       const c = readQb();
       if (c.ratio !== '' && !(Number(c.ratio) >= 0)) { msg.textContent = 'Ratio must be a number (or empty)'; return; }
       if (c.url !== '' && !/^https?:\/\//.test(c.url)) { msg.textContent = 'Address must start with http:// or https://'; return; }
+      const fhcUrl = fhc.input.value.trim();
+      if (fhcUrl !== '' && !/^https?:\/\//.test(fhcUrl)) { msg.textContent = 'filehostcrawler address must start with http:// or https://'; return; }
+      GM_setValue(FHC, fhcUrl);
       GM_setValue(IGN, parsePrefixes(ign.input.value));
       GM_setValue(DLH, parseHosts(dlh.input.value));
       GM_setValue(SORT, sortBox.checked);
+      GM_setValue(VRONLY, vrBox.checked);
+      { const mine = parsePrefixes(vrMy.input.value).map((x) => vrBase(x).toUpperCase()), not = parsePrefixes(vrNot.input.value).map((x) => vrBase(x).toUpperCase());
+        GM_setValue(VRMINE, { vr: uniq(mine.filter((x) => !not.includes(x))), notvr: uniq(not) }); }   // in both: not VR wins
       GM_setValue(TBPOS, posSel.value);
       GM_setValue(DPOS, dposSel.value);
       GM_setValue(ONEXT, Math.max(0, parseInt(nextIn.value, 10) || 0));
@@ -566,7 +709,8 @@
     cancel.addEventListener('click', onDone);
 
     const wrap = mk('div');
-    wrap.append(ign.wrap, dlh.wrap, sortWrap, posWrap, dposWrap, nextWrap, parWrap, dlyWrap,
+    wrap.append(ign.wrap, dlh.wrap, fhc.wrap, sortWrap, posWrap, dposWrap, nextWrap, parWrap, dlyWrap,
+                heading('VR'), vrWrap, vrMy.wrap, vrNot.wrap, vrInfo,
                 heading('Seen scenes (' + seenCodes().length + ')'), exp, imp, impFuzzy, fileIn, fuzzIn, seenMsg,
                 heading('qBittorrent remote access'), url.wrap, user.wrap, pass.wrap, ratio.wrap,
                 test, testMsg, msg, save, cancel);
@@ -849,11 +993,14 @@
 
   // --------------------- toolbar (every list page, position is a setting) ---------------------
   // Returns the buttons; callers attach behaviour to openAll / hide.
-  function makeToolbar(withNext) {
-    const [vert, horiz] = getToolbarPos().split('-');           // 'top'|'bottom', 'left'|'center'|'right'
+  // `mount`: an element of the page to put the toolbar in (inline, its panels open below it) instead of the fixed
+  // position of the setting (filehostcrawler: a fixed bar would cover the page's own header).
+  function makeToolbar(withNext, mount) {
+    const [vert, horiz] = mount ? ['top', 'left'] : getToolbarPos().split('-');   // 'top'|'bottom', 'left'|'center'|'right'
     const hCss = horiz === 'center' ? 'left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100vw - 16px);'
                                     : horiz + ':8px;';
-    const { host, root } = shadowUI('display:block;position:fixed;' + vert + ':8px;' + hCss + 'z-index:2147483647;');
+    const { host, root } = shadowUI(mount ? 'display:inline-block;position:relative;vertical-align:middle;z-index:20;'
+                                          : 'display:block;position:fixed;' + vert + ':8px;' + hCss + 'z-index:2147483647;');
     const side = horiz === 'left' ? 'flex-start' : horiz === 'center' ? 'center' : 'flex-end';
     // bottom positions: the bar stays at the screen edge and the panels open above it
     const col = mk('div', 'display:flex;flex-direction:' + (vert === 'top' ? 'column' : 'column-reverse') +
@@ -866,6 +1013,10 @@
     const nextCount = getOpenNext();
     const openNext = withNext && nextCount ? bb('Open next ' + nextCount, '#2a8', 'Opens the next ' + nextCount + ' unseen scenes, following the next pages if needed') : null;
     const hide = bb('', '#3582f7');
+    const vrBtn = bb(vrOnly() ? '✓ VR only' : 'VR only', vrOnly() ? '#c33' : '#555',
+      vrOnly() ? 'Showing VR scenes only (studios not known stay, with a "VR? yes / no" chooser). Click to show every scene.'
+               : 'Click to show VR scenes only');
+    vrBtn.addEventListener('click', () => { GM_setValue(VRONLY, !vrOnly()); location.reload(); });
     const wanted = bb('★ Wanted', '#c80', 'Scenes marked "I want"');
     const spotted = bb('📁 Folders', '#2a6f97', 'Rapidgator folder links seen on these pages');
     const gear = bb('⚙', '#555', 'Settings (qBittorrent, ignored prefixes, toolbar position…)');
@@ -877,8 +1028,9 @@
       vrRecent.href = location.origin + '/' + lang + '/search.php#vr-recent';
       vrRecent.title = 'New search: Genre = VR, released in the last ' + JAVLIB_RECENT_DAYS + ' days (by month)';
     }
-    bar.append(openAll, ...(openNext ? [openNext] : []), hide, wanted, spotted, ...(vrRecent ? [vrRecent] : []), gear);
-    const below = mk('div', 'display:flex;flex-direction:column;align-items:' + side + ';gap:4px');
+    bar.append(openAll, ...(openNext ? [openNext] : []), hide, vrBtn, wanted, spotted, ...(vrRecent ? [vrRecent] : []), gear);
+    const below = mk('div', 'display:flex;flex-direction:column;align-items:' + side + ';gap:4px' +
+      (mount ? ';position:absolute;top:100%;left:0;margin-top:4px' : ''));
     col.append(bar, below);
     root.appendChild(col);
 
@@ -912,7 +1064,7 @@
       GM_addValueChangeListener(WANT, () => { label(); if (wp) wp.render(); });
       GM_addValueChangeListener(SPOT, () => { spotLabel(); if (sp) sp.render(); });
     }
-    document.body.appendChild(host);
+    (mount || document.body).appendChild(host);
     return { openAll, openNext, hide };
   }
 
@@ -975,7 +1127,9 @@
   // ----------------- single-scene page box (position is a setting, shadow DOM) -----------------
   // info: { magnet, torrent, view } or null.  want: show "★ I want".
   // links: file-host links found in the page's comments (optional), offered through a "Copy links" button.
-  function detailBox({ code, info, want, links }) {
+  // decide: the links include Rapidgator files remembered from filehostcrawler: copying them is a decision, like
+  // "➕ qBittorrent" (the scene becomes seen, leaves the wanted list, and the tab closes).
+  function detailBox({ code, info, want, links, decide }) {
     const { host, root } = shadowUI('display:block;' + posCss(getDetailPos(), 10) + 'z-index:2147483647;');
     const box = mk('div', 'background:#222;color:#fff;padding:8px 10px;border-radius:6px;font:13px Arial,sans-serif;' +
       'box-shadow:0 2px 8px #0008;min-width:340px;max-width:90vw');
@@ -986,9 +1140,10 @@
       setTimeout(() => { if (!window.closed) alert('The browser refused to close this tab (it was not opened by the script).'); }, 300);
     };
     // Any decision (download, interested, not interested) marks the scene as seen.
-    const markSeen = () => { const m = /^(.+)-(\d+)$/.exec(code); if (m) markOpened(normKey(m[1], m[2])); };
+    // (a download or "I want" also takes it off the not-interested list; "Not interested" puts it back after this)
+    const markSeen = () => { const m = /^(.+)-(\d+)$/.exec(code); if (m) markOpened(normKey(m[1], m[2])); setNotInterested(code, false); };
 
-    let status = '', formOpen = false;
+    let status = '', fhcNote = '', formOpen = false;   // fhcNote: the filehostcrawler query ("Asking…", "no answer")
     function render(showForm) {
       formOpen = !!showForm;
       box.textContent = '';
@@ -1018,8 +1173,9 @@
         dl('⬇ Torrent', info.torrent, '#3582f7');
         dl('🧲 Magnet', info.magnet, '#3582f7');
       }
-      // "I want" is only offered when there is no torrent/magnet to download (an already wanted page keeps its "Keep" button)
-      const hasLink = !!(info && (info.magnet || info.torrent));
+      // "I want" is only offered when there is no torrent/magnet (or remembered Rapidgator file) to download
+      // (an already wanted page keeps its "Keep" button)
+      const hasLink = !!(info && (info.magnet || info.torrent)) || !!(decide && links && links.length);
       if (want && (!hasLink || isWanted(location.href))) {
         const w = mk('a', BIG + 'background:#c80', isWanted(location.href) ? '★ Keep' : '★ I want');
         w.href = '#';
@@ -1034,8 +1190,8 @@
       }
       const close = mk('a', BIG + 'background:#a44', '✖ Not interested');
       close.href = '#';
-      // Marks the scene as seen, removes it from the wanted list if it was there, and closes the tab.
-      close.addEventListener('click', (ev) => { ev.preventDefault(); markSeen(); removeWanted(location.href); closeTab(); });
+      // Marks the scene as seen and not interested, removes it from the wanted list if it was there, and closes the tab.
+      close.addEventListener('click', (ev) => { ev.preventDefault(); markSeen(); setNotInterested(code, true); removeWanted(location.href); removeWantedCode(code); closeTab(); });
       bigRow.appendChild(close);
       box.appendChild(bigRow);
 
@@ -1045,7 +1201,7 @@
         const label = '📋 Copy ' + (links.length > 1 ? links.length + ' links' : 'link');
         const cp = mk('a', BIG + 'background:#6a4bc4', label);
         cp.href = '#';
-        cp.title = links.join('\n');
+        cp.title = (decide ? 'Copies the links, marks the scene seen and closes this tab:\n' : '') + links.join('\n');
         cp.addEventListener('click', async (ev) => {
           ev.preventDefault();
           const text = links.join('\n');
@@ -1056,6 +1212,7 @@
             ta.remove();
           }
           cp.textContent = ok ? '✔ Copied' : '✗ Copy failed';
+          if (ok && decide) { markSeen(); removeWanted(location.href); removeWantedCode(code); setTimeout(closeTab, 800); return; }
           setTimeout(() => { cp.textContent = label; }, 2500);
         });
         cRow.appendChild(cp);
@@ -1073,6 +1230,7 @@
       }
 
       if (status) box.appendChild(mk('div', 'font-size:11px;color:#aaa;margin-bottom:4px', status));
+      if (fhcNote) box.appendChild(mk('div', 'font-size:11px;color:#aaa;margin-bottom:4px', fhcNote));
 
       if (info) {
         const cfgBtn = mk('a', BTN + 'background:#555;font-size:11px;padding:2px 6px', configured ? '⚙' : '⚙ Configure qBittorrent');
@@ -1089,6 +1247,9 @@
       update(o) {
         if ('info' in o) info = o.info;
         if ('links' in o) links = o.links;
+        if (o.addLinks) links = uniq((links || []).concat(o.addLinks));
+        if ('decide' in o) decide = o.decide;
+        if ('fhcNote' in o) fhcNote = o.fhcNote;
         if ('status' in o) status = o.status;
         if (!formOpen) render(false); // don't close the settings form the user is editing
       },
@@ -1135,6 +1296,7 @@
         return;
       }
       link.title = 'Find info for ' + e.key.toUpperCase();
+      if (vrOnly()) { e.vrq = vrChooser(kp); e.t.insertAdjacentElement('beforebegin', e.vrq); }
       const paintInfo = () => { const nf = !!getNF()[e.key]; link.classList.toggle('sil-nf', nf); link.textContent = nf ? 'ℹ✗' : 'ℹ'; };
       paintInfo();
       let busy = false;
@@ -1163,10 +1325,13 @@
       entries.forEach((e) => {
         // wanted scenes keep full visibility (never greyed out or hidden) and get a ★ badge
         const wanted = !!(e.t && ((e.key && want.has(e.key)) || isWanted(e.a.href)));
-        const is = !wanted && !!(e.key && seen.has(e.key));
+        const isSeen = !wanted && !!(e.key && seen.has(e.key));
+        const nvr = !wanted && !isSeen && notVr(e.key);            // "VR only": treated like a seen scene
+        const is = isSeen || nvr;
         e.el.classList.toggle('sil-l-seen', is);
         if (is) n++;
-        const text = wanted ? '★ wanted' : is ? '✓ seen' : '';
+        if (e.vrq) e.vrq.style.display = askVr(e.key) ? '' : 'none';
+        const text = wanted ? '★ wanted' : isSeen ? '✓ seen' : nvr ? 'not VR' : '';
         if (text && e.t) {
           if (!e.badge) { e.badge = document.createElement('span'); e.t.parentNode.insertBefore(e.badge, e.t); }
           e.badge.className = 'sil-l-badge' + (wanted ? ' sil-l-want' : '');
@@ -1180,7 +1345,7 @@
     hide.addEventListener('click', () => { GM_setValue(hideKey, !GM_getValue(hideKey, true)); apply(); });
     openAll.addEventListener('click', () => {
       const seen = seenSet();
-      const todo = entries.filter((e) => e.key && e.t && e.a.getAttribute('href') && !/^#/.test(e.a.getAttribute('href')) && !seen.has(e.key) && e.el.offsetParent !== null);
+      const todo = entries.filter((e) => e.key && e.t && e.a.getAttribute('href') && !/^#/.test(e.a.getAttribute('href')) && !seen.has(e.key) && !notVr(e.key) && e.el.offsetParent !== null);
       if (!todo.length) { alert('Nothing unchecked to open.'); return; }
       if (getSortAlpha()) todo.sort((x, y) => x.key.localeCompare(y.key, undefined, { numeric: true }));
       todo.reverse(); // new tabs are inserted right after this one
@@ -1222,7 +1387,7 @@
         let lastPickPage = 0;
         const consider = (key, href, page) => {
           if (picked.length >= LIMIT || !key || !href || keys.has(key)) return;
-          if (seen.has(key) || want.has(key) || isWanted(href)) return;
+          if (seen.has(key) || want.has(key) || isWanted(href) || notVr(key)) return;
           keys.add(key); picked.push({ key, href }); lastPickPage = Math.max(lastPickPage, page);
         };
         entries.forEach((e) => { if (e.el.offsetParent !== null && e.t) consider(e.key, e.a.href, cur); });
@@ -1270,7 +1435,7 @@
     });
     window.addEventListener('focus', apply);
     document.addEventListener('visibilitychange', apply);
-    if (typeof GM_addValueChangeListener === 'function') { GM_addValueChangeListener(KEY, apply); GM_addValueChangeListener(WANT, apply); }
+    if (typeof GM_addValueChangeListener === 'function') [KEY, WANT, VRMINE, VR18].forEach((k) => GM_addValueChangeListener(k, apply));
     apply();
   }
 
@@ -1283,6 +1448,30 @@
       ontimeout: () => resolve({ status: 0, text: '' }),
     });
   });
+
+  // Asks filehostcrawler (address in the "⚙" form) for the Rapidgator links of one scene ("3DSVR-0949"): its
+  // videos, files marked not working left out. Returns [] when it has none, null when it is not set or didn't answer.
+  // (Long timeout: each request reads every file the server knows, ~2 s, one at a time: 20 tabs opened at once wait
+  // for each other; and after a quiet time the server reads its file lists again, 15-20 s.)
+  function fhcSceneFiles(code) {
+    const base = getFhc(), m = LCODE_RE.exec(code || '');
+    if (!base || !m) return Promise.resolve(null);
+    const n = parseInt(m[2], 10), want = m[1].toUpperCase() + '-' + pad(n, 3);   // the server's form: "3DSVR-949"
+    const rx2 = '(?<![A-Za-z])(' + m[1] + '.*(?<!\\d)0*' + n + '(?!\\d))';
+    return new Promise((resolve) => {
+      GM_xmlhttpRequest({
+        method: 'GET', timeout: 120000,
+        url: base + '/api/files?' + new URLSearchParams({ rx2, type: 'video', nw: 'hide', sort: 'file', dir: 'asc', limit: 2000 }),
+        onload: (r) => {
+          if (r.status !== 200) { resolve(null); return; }
+          try { resolve(uniq(JSON.parse(r.responseText).items.filter((x) => (x.code || '').toUpperCase() === want).map((x) => x.url))); }
+          catch (e) { resolve(null); }
+        },
+        onerror: () => resolve(null),
+        ontimeout: () => resolve(null),
+      });
+    });
+  }
 
   // Per-site throttle: waits until the global delay setting has passed since the last request to that site.
   // (Declared here, before the listing-site branch returns: the wanted panel uses it on every site.)
@@ -1358,8 +1547,290 @@
   const BLOCK_RE = /just a moment|cf-chrome|captcha|access denied|attention required|too many requests/i;
 
   migrateOpened();
+  if (vrOnly()) fetchVr(getFhc(), false);
+
+  // ================= filehostcrawler web UI: the Files tab (Rapidgator files) =================
+  // Like sukebei, but the rows are Rapidgator files: an ℹ link before each scene code looks the description page up
+  // and remembers every Rapidgator link of the scene (the page's Videos / All files choice, files marked not working
+  // left out), so the description page offers "📋 Copy N links". The table is rebuilt by the page at every search,
+  // sort and page change: rows are decorated again each time.
+  const isFhcPage = () => document.title.trim() === 'filehostcrawler' && !!document.getElementById('filesBody');
+  function fhcMode() {
+    const body = document.getElementById('filesBody');
+    const bars = document.querySelectorAll('#t-files .bar');
+    if (GM_getValue(FHC, null) === null) GM_setValue(FHC, location.origin);   // first visit: scene pages can ask this server
+    // Exchange with the server: it gets the wanted, seen, not-interested and not-found lists (and your VR / not VR
+    // studios) for its Files tab filters ("wanted only", "hide checked", "VR only"): the server leaves the checked scenes
+    // out of its pages, so they are full. Sent now and at every change made in any tab;
+    // this script gets its VR studio list (from the r18.dev database).
+    let pushTimer = null, pushedOnce = false;
+    const pushLists = async () => {
+      const wanted = Object.values(getWanted()).map((it) => ({ code: it.code || codeIn(it.title) || codeIn(it.url) || '', url: it.url })).filter((x) => x.code);
+      const m = getVrMine();
+      try {
+        const r = await fetch('/api/triage', { method: 'POST', headers: { 'X-Filehostcrawler': '1', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ wanted, not_interested: Object.keys(GM_getValue(NI, {})).map((k) => k.toUpperCase()),
+                                 seen: Object.keys(getOpened()).map((k) => k.toUpperCase()),
+                                 not_found: Object.keys(getNF()).map((k) => k.toUpperCase()), vr: m.vr, notvr: m.notvr }) });
+        if (r.ok && !pushedOnce) {                 // first sync: show the list again with the new filters
+          pushedOnce = true;
+          const tri = document.getElementById('qTri');
+          if (tri) tri.dispatchEvent(new Event('change'));
+        }
+      } catch (e) { /* the server is older or down: no filters, nothing else changes */ }
+    };
+    pushLists();
+    if (typeof GM_addValueChangeListener === 'function') [WANT, NI, KEY, NF, VRMINE].forEach((k) => GM_addValueChangeListener(k, () => {
+      clearTimeout(pushTimer); pushTimer = setTimeout(pushLists, 1500);
+    }));
+    fetchVr(location.origin, true);
+    const st = document.createElement('style');
+    st.textContent = `
+      a.sil-link { margin-right:6px; padding:0 5px; border:1px solid #888; border-radius:3px; text-decoration:none;
+                   background:#eef; color:#225 !important; font:bold 14px Arial,sans-serif; cursor:pointer; }
+      a.sil-link.sil-seen { background:#eee; color:#888 !important; border-color:#ccc; font-size:9px; font-weight:normal; }
+      a.sil-link.sil-nf { background:#fee; color:#a55 !important; border-color:#dbb; font-size:9px; font-weight:normal; }
+      span.sil-want { margin-right:4px; padding:0 4px; font:bold 11px Arial,sans-serif; color:#fff; background:#c80;
+                      border:1px solid #a60; border-radius:3px; }
+      tr.sil-seen td, tr.sil-nf td, tr.sil-notvr td { opacity:.45; }
+      body.sil-hide tr.sil-old { display:none; }`;
+    document.head.appendChild(st);
+    const { openAll, openNext, hide } = makeToolbar(true, bars[bars.length - 1]);
+    const val = (sel) => { const e = document.querySelector(sel); return e ? e.value : ''; };
+    const api = async (params) => {
+      const r = await fetch('/api/files?' + new URLSearchParams(params), { headers: { 'X-Filehostcrawler': '1' } });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+      return d;
+    };
+    // [["SIVR", "13"], ...] -> (?<![A-Za-z])(SIVR.*(?<!\d)0*(13|14)(?!\d)|...), the page's own "JAV codes" regex
+    const codesRx = (pairs) => {
+      const by = {};
+      pairs.forEach(([p, n]) => { (by[p.toUpperCase()] = by[p.toUpperCase()] || new Set()).add(String(parseInt(n, 10))); });
+      const parts = Object.keys(by).sort().map((p) => { const n = [...by[p]]; return p + '.*(?<!\\d)0*' + (n.length > 1 ? '(' + n.join('|') + ')' : n[0]) + '(?!\\d)'; });
+      return parts.length ? '(?<![A-Za-z])(' + parts.join('|') + ')' : '';
+    };
+    // Every file of these scenes (server codes, "SIVR-013"): one request (2000 rows at a time), then exact code match.
+    // Returns Map "SIVR-013" -> [{ url, name }].
+    async function filesFor(codes) {
+      const want = new Set(codes.map((c) => c.toUpperCase())), out = new Map();
+      if (!want.size) return out;
+      const rx2 = codesRx([...want].map((c) => c.split('-')));
+      for (let offset = 0; ; offset += 2000) {
+        const d = await api({ rx2, type: val('#qType') || 'video', nw: 'hide', sort: 'file', dir: 'asc', limit: 2000, offset });
+        (d.items || []).forEach((r) => {
+          const c = (r.code || '').toUpperCase();
+          if (want.has(c)) { if (!out.has(c)) out.set(c, []); out.get(c).push({ url: r.url, name: r.name }); }
+        });
+        if (!d.items || !d.items.length || offset + 2000 >= d.total) break;
+      }
+      return out;
+    }
+    // The lookup sites want the number as the studio writes it: the server stores "3DSVR-949" for "3DSVR-0949-A.mp4",
+    // so take it from the file name when it has 3 or 4 digits there (as sukebei titles do), else the server's form.
+    const lookupCode = (code, name) => {
+      const [p, n] = code.split('-');
+      const m = new RegExp('(?<![A-Za-z0-9])' + p + '[-_ ]?(0*' + parseInt(n, 10) + ')(?!\\d)', 'i').exec(name || '');
+      return (p + '-' + (m && m[1].length >= 3 && m[1].length <= 4 ? m[1] : n)).toLowerCase();
+    };
+    // Remembers the scene's files (for the description page), then looks it up. Returns the URL found, or null.
+    async function lookupScene(lc, files, onProgress) {
+      if (files && files.length) saveLinks(lc, { files: files.map((f) => f.url), view: location.origin + '/#files' });
+      const found = await findScene(lc, onProgress);
+      markNF(lc, found);
+      return found;
+    }
+    const wantedKeys = () => new Set(Object.values(getWanted()).map((w) => {
+      const m = LCODE_RE.exec(w.code || codeIn(w.url)); return m ? normKey(m[1], m[2]) : null;
+    }).filter(Boolean));
+    const busy = new Set();                     // scene keys being looked up
+    // state: 'busy', 'seen', 'nf' (no site has it), 'want' (wanted: never greyed out or hidden) or '' (unchecked)
+    const stateOf = (e, o, nf, want) => busy.has(e.key) ? 'busy' : want.has(e.key) ? 'want'
+      : o[e.key] ? 'seen' : nf[e.lc] ? 'nf' : '';
+
+    let registry = [];                          // the rows of the table shown now: { tr, code, key, lc, link, badge }
+    function paintAll() {
+      const o = getOpened(), nf = getNF(), want = wantedKeys();
+      registry.forEach((e) => {
+        const s = stateOf(e, o, nf, want);
+        e.link.classList.toggle('sil-seen', s === 'seen');
+        e.link.classList.toggle('sil-nf', s === 'nf');
+        e.link.textContent = s === 'busy' ? '…' : s === 'seen' ? 'ℹ✓' : s === 'nf' ? 'ℹ✗' : 'ℹ';
+        e.tr.classList.toggle('sil-seen', s === 'seen');
+        e.tr.classList.toggle('sil-nf', s === 'nf');
+        e.badge.style.display = s === 'want' ? '' : 'none';
+        e.tr.classList.toggle('sil-notvr', s !== 'want' && s !== 'busy' && notVr(e.key));   // "VR only"
+        if (e.vrq) e.vrq.style.display = askVr(e.key) ? '' : 'none';
+      });
+    }
+    // "Hide checked rows": only rows already checked when the table is drawn or the button is clicked, so a row
+    // doesn't vanish under the cursor right after its lookup.
+    const HIDE = 'hideSeen:filehostcrawler';
+    function applyHide() {
+      const h = GM_getValue(HIDE, true);
+      const done = (e) => ['sil-seen', 'sil-nf', 'sil-notvr'].some((c) => e.tr.classList.contains(c));
+      registry.forEach((e) => e.tr.classList.toggle('sil-old', h && done(e)));
+      document.body.classList.toggle('sil-hide', h);
+      hide.textContent = (h ? 'Show' : 'Hide') + ' checked rows (' + registry.filter(done).length + ')';
+    }
+    hide.addEventListener('click', () => { GM_setValue(HIDE, !GM_getValue(HIDE, true)); applyHide(); });
+
+    // One ℹ link per row. File rows: Scene | Release | File (link) | ...; "one row per scene": Scene (bold) | Files | Example | ...
+    function decorate(tr) {
+      const td = tr.cells[0];
+      const m = td && LCODE_RE.exec(td.textContent);
+      if (!m || getIgnored().includes(m[1].toUpperCase())) return null;
+      const code = m[1].toUpperCase() + '-' + m[2];
+      const nameEl = tr.querySelector('td.fname a') || tr.cells[2];
+      const e = { tr, code, key: normKey(m[1], m[2]), lc: lookupCode(code, nameEl && nameEl.textContent) };
+      e.link = document.createElement('a');
+      e.link.className = 'sil-link'; e.link.href = '#'; e.link.title = 'Find info for ' + code + ' (remembers its Rapidgator links)';
+      e.badge = document.createElement('span');
+      e.badge.className = 'sil-want'; e.badge.textContent = '★ wanted';
+      if (vrOnly()) e.vrq = vrChooser(m[1]);
+      const onUse = async (ev) => {
+        if (ev.type === 'auxclick' && ev.button !== 1) return;
+        ev.preventDefault(); ev.stopPropagation();
+        if (busy.has(e.key)) return;
+        const tab = window.open('about:blank', '_blank');   // inside the click, so popup blockers allow it
+        busy.add(e.key); paintAll();
+        let found = null;
+        try {
+          let files = [];
+          try { files = (await filesFor([code])).get(code) || []; }
+          catch (err) { e.link.title = 'filehostcrawler: ' + err.message + ' (links not remembered)'; }
+          found = await lookupScene(e.lc, files, (name) => { e.link.title = 'Trying ' + name + '…'; });
+          if (!found) e.link.title = errCodes.has(e.lc) ? 'Lookup failed (site error), try again later' : 'Not found on any site';
+        } finally { busy.delete(e.key); paintAll(); }
+        if (tab) tab.location.href = found || 'https://www.google.com/search?q=' + encodeURIComponent(code);
+      };
+      e.link.addEventListener('click', onUse);
+      e.link.addEventListener('auxclick', onUse);
+      td.prepend(e.link, e.badge, ...(e.vrq ? [e.vrq] : []));
+      return e;
+    }
+    // The page replaces the whole table body: decorate the new rows, forget the old ones.
+    let drawing = false;
+    function redraw() {
+      if (drawing) return;
+      drawing = true;
+      try {
+        registry = [];
+        body.querySelectorAll('tr').forEach((tr) => {
+          if (!tr.silEntry) tr.silEntry = decorate(tr) || 'none';
+          if (tr.silEntry !== 'none') registry.push(tr.silEntry);
+        });
+        paintAll();
+        applyHide();
+      } finally { drawing = false; }
+    }
+    new MutationObserver(() => { if (!drawing) redraw(); }).observe(body, { childList: true });
+    window.addEventListener('focus', paintAll);
+    document.addEventListener('visibilitychange', paintAll);
+    if (typeof GM_addValueChangeListener === 'function') [KEY, NF, WANT, VRMINE, VR18].forEach((k) => GM_addValueChangeListener(k, paintAll));
+    redraw();
+
+    // Looks the scenes up (PARALLEL at a time, their files first, in one request) and opens what is found in
+    // background tabs. `limit`: stop once that many were found. Tabs open as found, or at the end in code order.
+    async function lookupAndOpen(cands, limit, progress) {
+      const found = [];
+      const filesBy = await filesFor(cands.map((c) => c.code)).catch(() => new Map());
+      const sortAlpha = getSortAlpha();
+      let i = 0;
+      const worker = async () => {
+        while (i < cands.length && found.length < limit) {
+          const c = cands[i++];
+          busy.add(c.key); paintAll();
+          let url = null;
+          try { url = await lookupScene(c.lc, filesBy.get(c.code), null); } finally { busy.delete(c.key); paintAll(); }
+          if (url && found.length < limit) {
+            const f = { code: c.code, url };
+            found.push(f);
+            if (!sortAlpha) { f.opened = true; openBg(url); }
+          }
+          if (progress) progress(found.length);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(getParallel(), cands.length) }, worker));
+      return found;
+    }
+    const openFound = (found) => {
+      if (getSortAlpha()) found.sort((x, y) => x.code.localeCompare(y.code, undefined, { numeric: true }));
+      found.reverse();                          // new tabs are inserted right after this one
+      found.filter((f) => !f.opened).forEach((f) => openBg(f.url));
+    };
+    const unchecked = (e, o, nf) => !busy.has(e.key) && !o[e.key] && !nf[e.lc] && !notVr(e.key);
+
+    // "Open all unchecked": the unchecked scenes of the rows shown.
+    let busyAll = false;
+    openAll.addEventListener('click', async () => {
+      if (busyAll) return;
+      const o = getOpened(), nf = getNF(), keys = new Set();
+      const todo = registry.filter((e) => e.tr.offsetParent !== null && unchecked(e, o, nf) && !keys.has(e.key) && keys.add(e.key));
+      if (!todo.length) { alert('Nothing unchecked to open.'); return; }
+      busyAll = true;
+      const label = openAll.textContent;
+      try {
+        openAll.textContent = 'Looking up… (0/' + todo.length + ')';
+        const found = await lookupAndOpen(todo, Infinity, (n) => { openAll.textContent = 'Looking up… (' + n + ' found)'; });
+        if (!found.length) alert('None of the ' + todo.length + ' scenes was found on the lookup sites.');
+        openFound(found);
+      } finally { openAll.textContent = label; busyAll = false; }
+    });
+
+    // "Open next N": the unchecked scenes of the whole search (the page's search fields, filters and sort), one row
+    // per scene, from the top of the list. Seen scenes are skipped without a request: no page to remember.
+    // Only scenes that have a description page count toward N.
+    let busyNext = false;
+    if (openNext) openNext.addEventListener('click', async () => {
+      if (busyNext) return;
+      busyNext = true;
+      const LIMIT = getOpenNext(), label = openNext.textContent;
+      try {
+        let sort = {};
+        try { sort = JSON.parse(localStorage.rgSort || '{}'); } catch (err) { /* the page's default */ }
+        const typed = [...val('#qCodes').matchAll(/(\d{0,4}[A-Za-z]+)[-_ ]*(\d+)/g)].map((m) => [m[1], m[2]]);
+        const rxOn = document.querySelector('#qRxOn');
+        const query = { q: val('#qText').trim(), type: val('#qType') || 'video', new: val('#qNew'), nw: val('#qNw') || 'hide',
+                        rx: rxOn && rxOn.checked ? val('#qRx').trim() : '', rx2: codesRx(typed),
+                        sort: sort.key || 'seen', dir: sort.dir || 'desc', group: 'code', limit: 2000,
+                        tri: 'hideni', vr: vrOnly() ? '1' : '' };   // checked and not VR scenes left out by the server
+        const o = getOpened(), nf = getNF(), ign = getIgnored(), keys = new Set();
+        const found = [];
+        let offset = 0, total = Infinity, queue = [], stop = '';
+        while (found.length < LIMIT) {
+          if (queue.length) {                   // look up only as many as are still needed
+            const batch = queue.splice(0, LIMIT - found.length);
+            found.push(...await lookupAndOpen(batch, LIMIT - found.length,
+              (n) => { openNext.textContent = 'Looking up… (' + (found.length + n) + '/' + LIMIT + ')'; }));
+            continue;
+          }
+          if (offset >= total) { stop = 'End of the list.'; break; }
+          openNext.textContent = 'Reading the list… (' + found.length + '/' + LIMIT + ')';
+          let d;
+          try { d = await api(Object.assign({}, query, { offset })); }
+          catch (err) { stop = 'filehostcrawler: ' + err.message; break; }
+          total = d.total || 0;
+          offset += 2000;
+          (d.items || []).forEach((r) => {
+            const m = LCODE_RE.exec(r.code || '');
+            if (!m || ign.includes(m[1].toUpperCase())) return;
+            const code = m[1].toUpperCase() + '-' + m[2];
+            const e = { code, key: normKey(m[1], m[2]), lc: lookupCode(code, r.name) };
+            if (keys.has(e.key) || !unchecked(e, o, nf)) return;
+            keys.add(e.key);
+            queue.push(e);
+          });
+        }
+        if (!found.length) { alert('Nothing to open.' + (stop ? ' ' + stop : '')); return; }
+        if (found.length < LIMIT && stop) alert('Only ' + found.length + ' scenes found. ' + stop);
+        openFound(found);
+      } finally { openNext.textContent = label; busyNext = false; }
+    });
+  }
 
   // ======================= LISTING / DESTINATION SITES =======================
+  if (isFhcPage()) { fhcMode(); return; }
   if (!/(^|\.)nyaa\.si$/.test(location.hostname)) {
     const ls = LIST_SITES.find((x) => location.hostname === x.domain || location.hostname.endsWith('.' + x.domain));
     const titleText = () => ((document.querySelector('h1.entry-title, h1.post-title, h1.title, h1') || {}).textContent || '') + ' ' + document.title;
@@ -1368,13 +1839,18 @@
       const m = (idEl && LCODE_RE.exec(idEl.textContent)) || LCODE_RE.exec(titleText()) || LCODE_RE.exec(location.search); // last: "?id=CODE" (jvrlibrary)
       return m ? m[1].toUpperCase() + '-' + m[2] : null;
     };
-    // sukebei info for a lookup destination (matched by code in the URL / title)
+    // Links remembered for a lookup destination (matched by code in the URL / title), from every matching key
+    // ("3dsvr-0949" from sukebei, "3dsvr-949"...): info = the newest torrent / magnet (or null), files = the
+    // Rapidgator files from filehostcrawler.
     const savedInfo = () => {
       const links = GM_getValue(LINKS, {});
-      const c = Object.keys(links)
+      const keys = Object.keys(links)
         .filter((k) => codeRegex(k).test(location.href) || codeRegex(k).test(document.title))
-        .sort((a, b) => links[b].t - links[a].t)[0];
-      return c ? { code: c.toUpperCase(), info: links[c] } : null;
+        .sort((a, b) => links[b].t - links[a].t);
+      if (!keys.length) return null;
+      const tor = keys.find((k) => links[k].magnet || links[k].torrent);
+      return { code: keys[0].toUpperCase(), info: tor ? links[tor] : null,
+               files: uniq([].concat(...keys.map((k) => links[k].files || []))) };
     };
 
     // javlibrary keeps each comment's text (BBCode) in a hidden textarea
@@ -1402,9 +1878,10 @@
         const code = pageCode();
         const saved = ls.alsoDestination ? savedInfo() : null;
         let info = saved ? saved.info : null;
+        const savedFiles = saved ? saved.files : [];                 // Rapidgator files remembered from filehostcrawler
         // file-host links (rapidgator...) found anywhere on the page itself: link targets and plain text
-        const pageFiles = scanText([...document.querySelectorAll('a[href]')].map((a) => a.href).join('\n') + '\n' +
-                                   ((document.body && document.body.textContent) || '')).files;
+        let pageFiles = uniq(savedFiles.concat(scanText([...document.querySelectorAll('a[href]')].map((a) => a.href).join('\n') + '\n' +
+                                   ((document.body && document.body.textContent) || '')).files));
         let links = pageFiles;
         const infoFrom = (c, prev) => (c.magnet || c.torrent ? { magnet: c.magnet, torrent: c.torrent, view: location.href } : prev);
         let localTexts = '';
@@ -1419,7 +1896,18 @@
           if (mg) info = { magnet: mg.href, torrent: null, view: location.href };
         }
         const isCommentsPage = /videocomments\.php$/.test(location.pathname);   // javlibrary's "all comments" page
-        const box = (code || saved) ? detailBox({ code: code || saved.code, info, want: !!ls.want && !isCommentsPage, links }) : null;
+        const box = (code || saved) ? detailBox({ code: code || saved.code, info, want: !!ls.want && !isCommentsPage, links,
+                                                  decide: savedFiles.length > 0 }) : null;
+        // the scene's Rapidgator files, straight from filehostcrawler (kept in pageFiles for the comment scan below);
+        // not when the Files tab already gave them (no need to ask again, the server answers one request at a time)
+        if (box && getFhc() && !savedFiles.length) {
+          box.update({ fhcNote: 'Asking filehostcrawler…' });
+          fhcSceneFiles(code || saved.code).then((files) => {
+            if (!files) { box.update({ fhcNote: 'filehostcrawler: no answer (' + getFhc() + ')' }); return; }
+            if (files.length) pageFiles = uniq(pageFiles.concat(files));
+            box.update(files.length ? { addLinks: files, decide: true, fhcNote: '' } : { fhcNote: '' });
+          });
+        }
         if (box && ls.comments) {
           // Then read ALL the comments (every language, every page) from "videocomments.php?v=ID&mode=2"
           // Like a user would: follow the page's own "Show Comments in All Languages" link (or "See All comments"),
@@ -1462,9 +1950,19 @@
       if (items.length >= 2) listMode(ls, items);                    // a listing page
       return;
     }
-    // other lookup destinations (jvrlibrary, javdatabase, r18...): sukebei torrent box
+    // other lookup destinations (javdatabase, r18...): sukebei torrent / filehostcrawler files box, shown when
+    // something was remembered for the scene or filehostcrawler has files of it
     const saved = savedInfo();
-    if (saved) detailBox({ code: saved.code, info: saved.info, want: false });
+    let box = saved ? detailBox({ code: saved.code, info: saved.info, want: false, links: saved.files, decide: saved.files.length > 0 }) : null;
+    const code = saved ? saved.code : pageCode();
+    if (code && getFhc() && !(saved && saved.files.length)) {
+      if (box) box.update({ fhcNote: 'Asking filehostcrawler…' });
+      fhcSceneFiles(code).then((files) => {
+        if (!files) { if (box) box.update({ fhcNote: 'filehostcrawler: no answer (' + getFhc() + ')' }); return; }
+        if (box) box.update(files.length ? { addLinks: files, decide: true, fhcNote: '' } : { fhcNote: '' });
+        else if (files.length) box = detailBox({ code, info: null, want: false, links: files, decide: true });
+      });
+    }
     return;
   }
 
@@ -1513,7 +2011,8 @@
                         font-size:9px; font-weight:normal; }
     tr.sil-seen a[href^="/view/"]:not(.comments):not(.sil-link),
     tr.sil-nf a[href^="/view/"]:not(.comments):not(.sil-link),
-    tr.sil-nocode a[href^="/view/"]:not(.comments):not(.sil-link) { opacity:.55; }
+    tr.sil-nocode a[href^="/view/"]:not(.comments):not(.sil-link),
+    tr.sil-notvr a[href^="/view/"]:not(.comments):not(.sil-link) { opacity:.55; }
     body.sil-hide tr.sil-old { display:none; }
   `;
   document.head.appendChild(STYLE);
@@ -1536,21 +2035,27 @@
   function applyHide() {
     const hide = GM_getValue('hideSeen', true);
     document.querySelectorAll('tr.sil-old').forEach((r) => r.classList.remove('sil-old'));
-    if (hide) document.querySelectorAll('tr.sil-seen, tr.sil-nf, tr.sil-nocode').forEach((r) => r.classList.add('sil-old'));
+    const DONE = 'tr.sil-seen, tr.sil-nf, tr.sil-nocode, tr.sil-notvr';
+    if (hide) document.querySelectorAll(DONE).forEach((r) => r.classList.add('sil-old'));
     document.body.classList.toggle('sil-hide', hide);
-    const n = document.querySelectorAll('tr.sil-seen, tr.sil-nf, tr.sil-nocode').length;
+    const n = document.querySelectorAll(DONE).length;
     btn.textContent = (hide ? 'Show' : 'Hide') + ' checked rows (' + n + ')';
   }
   btn.addEventListener('click', () => { GM_setValue('hideSeen', !GM_getValue('hideSeen', true)); applyHide(); });
 
   const registry = [];
+  // "VR only": a scene of a studio that is not VR counts as checked; unknown studios get the "VR? yes / no" chooser
+  const paintVr = (r) => {
+    if (r.row) r.row.classList.toggle('sil-notvr', notVr(r.key));
+    if (r.vrq) r.vrq.style.display = askVr(r.key) ? '' : 'none';
+  };
   function refresh() {
     const o = getOpened(), nf = getNF();
-    registry.forEach((r) => paint(r.link, r.row, stateOf(r.code, o, nf)));
+    registry.forEach((r) => { paint(r.link, r.row, stateOf(r.code, o, nf)); paintVr(r); });
   }
   window.addEventListener('focus', refresh);
   document.addEventListener('visibilitychange', refresh);
-  if (typeof GM_addValueChangeListener === 'function') { GM_addValueChangeListener(KEY, refresh); GM_addValueChangeListener(NF, refresh); }
+  if (typeof GM_addValueChangeListener === 'function') [KEY, NF, VRMINE, VR18].forEach((k) => GM_addValueChangeListener(k, refresh));
 
   function decorate(titleEl, row) {
     if (titleEl.dataset.silDone) return;
@@ -1605,15 +2110,18 @@
       // Open the tab now (inside the click) so popup blockers allow it.
       run(window.open('about:blank', '_blank'));
     };
-    registry.push({ code, link, row, run, lookup, isBusy: () => busy });
+    const r = { code, key: normKey(m[1], m[2]), link, row, run, lookup, isBusy: () => busy };
+    registry.push(r);
     link.addEventListener('click', onUse);
     link.addEventListener('auxclick', onUse);
     titleEl.insertAdjacentElement('beforebegin', link);
+    if (row && vrOnly()) { r.vrq = vrChooser(m[1]); titleEl.insertAdjacentElement('beforebegin', r.vrq); }
+    paintVr(r);
   }
 
   const pending = () => {
     const o = getOpened(), nf = getNF();
-    return registry.filter((r) => r.row && !r.isBusy() && !stateOf(r.code, o, nf) &&
+    return registry.filter((r) => r.row && !r.isBusy() && !stateOf(r.code, o, nf) && !notVr(r.key) &&
                                   r.row.offsetParent !== null);
   };
 
@@ -1661,7 +2169,7 @@
         if (!m || getIgnored().includes(m[1].toUpperCase())) return;
         const code = (m[1] + '-' + m[2]).toLowerCase();
         const k = normKey(m[1], m[2]);
-        if (stateOf(code, o, nf) || seenKeys.has(k)) return;
+        if (stateOf(code, o, nf) || seenKeys.has(k) || notVr(k)) return;
         seenKeys.add(k);
         const t = row.querySelector('a[href$=".torrent"], a[href^="/download/"]');
         const mg = row.querySelector('a[href^="magnet:"]');

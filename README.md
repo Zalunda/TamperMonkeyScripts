@@ -2,7 +2,7 @@
 
 | Item | Description |
 |------|-------------|
-| [jav-scene-triage.js](jav-scene-triage.js) | **JAV Scene Triage**, a Tampermonkey script: finds scene descriptions, remembers seen scenes across sites, opens all unseen scenes, keeps a wanted list and a list of the Rapidgator folders seen. |
+| [jav-scene-triage.js](jav-scene-triage.js) | **JAV Scene Triage**, a Tampermonkey script: finds scene descriptions (from sukebei, filehostcrawler's Rapidgator files and listing sites), remembers seen scenes across sites, opens all unseen scenes, keeps a wanted list, a not-interested list (both sent to filehostcrawler) and a list of the Rapidgator folders seen, and can show VR scenes only. |
 | [startup-pinned-tab/](startup-pinned-tab/) | Small Chrome extension: on browser start, switches to the first pinned tab and closes the blank New Tab page. |
 
 ## What the script does
@@ -19,6 +19,39 @@ the scene listing sites, without looking at the same scene twice.
 - The torrent/magnet links of the sukebei row are remembered, so they show up in a box
   at the top left of the scene's page: **⬇ Torrent**, **🧲 Magnet**, link back to the
   sukebei page, and **➕ qBittorrent** to send it straight to qBittorrent.
+
+### Find the description of a scene (Rapidgator files, filehostcrawler)
+
+- On the **Files** tab of the [filehostcrawler](https://github.com/Zalunda/FileHostCrawler) web UI, an **ℹ** link is added
+  before every scene code (in both views: one row per file, or *one row per scene*). It works like on sukebei: it
+  opens the first lookup site that has the scene (Google if none has it).
+- Before the lookup, the script asks filehostcrawler for **every Rapidgator file of that scene** (with the tab's
+  *Videos* / *All files* choice, files marked *not working* left out) and remembers their links. On the scene's
+  description page (jvrlibrary, javdatabase, r18.dev, maxjav), the box then has **📋 Copy N links**, ready for
+  JDownloader's LinkGrabber. Copying them is a decision, like **➕ qBittorrent**: the scene becomes seen, leaves the
+  wanted list, and the tab closes. (A scene also found on sukebei keeps its torrent buttons too.)
+- Scene pages also **ask filehostcrawler directly**, however you got there (sukebei, 3xplanet, javlibrary, maxjav…):
+  when it has videos of the scene (files marked *not working* left out), the box gets **📋 Copy N links** the same
+  way, and "★ I want" is not offered (there is something to download). On javdatabase and r18.dev, a box is shown
+  just for that. The address is saved by itself the first time you open the filehostcrawler page; change it or
+  turn this off (empty) in ⚙ (**filehostcrawler address**).
+  The box says *Asking filehostcrawler…* while it waits. Each request reads every file the server knows (about
+  2 s), one at a time, so 20 tabs opened at once take a while; *no answer* means the server could not be reached.
+  The first time, Tampermonkey asks to allow the request to that address: choose **Always allow**.
+- The toolbar sits in the Files tab, next to *Copy links*. **Open all unchecked** looks up the unchecked scenes of
+  the rows shown. **Open next 20** goes through the whole search (your search fields, filters and sort, one row per
+  scene, from the top) and opens the next 20 unchecked scenes that have a description page: seen scenes are skipped
+  without any request, so no page needs to be remembered. **Hide checked rows** hides seen and not-found scenes.
+- Wanted scenes get an orange **★ wanted** badge and are never greyed out or hidden (they are not opened by the two
+  buttons: use their ℹ).
+- **Sync with filehostcrawler**: when its page opens, and again at every change made in any tab while it is open, the
+  script sends it the **wanted** list (codes and links; the server turns the codes into the same regex as *Copy as
+  regex*), the **seen**, **not-interested** and **not-found** lists and your own VR / not VR studios. Its Files tab then has
+  *wanted only*, *hide checked* (the default: every scene the script would grey out, except the wanted ones, is left out
+  by the server, so pages stay full) and *VR only* filters: with *wanted only* and *one row per scene*, *Copy links*
+  copies every file of the wanted scenes shown. In return, the script gets filehostcrawler's list of VR studios (for **VR only**, below).
+- The script runs on any address on port **8765** (filehostcrawler's default) whose page is filehostcrawler. On
+  another port, add it in Tampermonkey: the script's **Settings** tab, **User includes**, e.g. `http://*:9000/*`.
 
 ### Remember scenes already seen, across all sites
 
@@ -56,6 +89,25 @@ the scene listing sites, without looking at the same scene twice.
   removed, and **Open all** opens them all in tabs.
 - On listing pages, wanted scenes get an orange **★ wanted** badge instead of the grey "✓ seen" one, and they are never greyed out or hidden by **Hide seen**.
 - **✖ Not interested** on a wanted scene removes it from the list.
+
+### Not-interested list
+
+- **✖ Not interested** on a scene page also puts the scene on a not-interested list (a later **★ I want** or a
+  download takes it off). It is sent to filehostcrawler with the wanted list. Scenes rejected with versions before
+  1.2 are only "seen": they are not on it.
+
+### VR only
+
+- The **VR only** toolbar button (or ⚙, **VR**) turns it on or off (the page reloads). When it is on, scenes of
+  studios that are not VR count like seen ones: greyed out with a "not VR" badge, hidden by **Hide seen** /
+  **Hide checked rows**, and skipped by **Open all** and **Open next** (on sukebei, listing sites and filehostcrawler).
+- Which studios are VR: first your own lists (⚙, **VR studios** / **Not VR studios**), then filehostcrawler's list,
+  made from the VR categories of your r18.dev database (*Import release dates* in its Settings tab). A studio with both
+  kinds of titles there (SSR, PDS…) is decided title by title. `3DSVR` and `DSVR` are the same studio.
+  The script asks filehostcrawler for the list when its page opens, and at most once a day from other pages.
+- A studio in none of the lists stays visible, with a small **STUDIO VR? yes / no** chooser next to the scene:
+  your answer goes to your own lists and applies at once to every scene of that studio, in every tab.
+- Without a list from filehostcrawler, codes with "VR" in them count as VR and every other studio is unknown.
 
 ### Keep a list of Rapidgator folders
 
@@ -159,7 +211,8 @@ The **ℹ** link and **Open all unchecked** open new tabs, which Chrome may bloc
 
 Or add all the sites at once in `chrome://settings/content/popups`, under
 **Allowed to send pop-ups and use redirects**, then **Add** each site
-(`sukebei.nyaa.si`, `myjavbay.com`, `maxjav.com`, `3xplanet.net`, `jav-angel.net`).
+(`sukebei.nyaa.si`, `myjavbay.com`, `maxjav.com`, `3xplanet.net`, `jav-angel.net`, and your filehostcrawler
+address, e.g. `http://<server>:8765`).
 
 Since pop-ups are now allowed on these sites, which are full of ads, it is a good idea to
 also install a blocker in this profile (Chrome Web Store), such as **uBlock Origin Lite**
