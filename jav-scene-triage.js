@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JAV Scene Triage
 // @namespace    zalunda.specializedbrowser
-// @version      1.4
+// @version      1.7
 // @description  Go through sukebei, filehostcrawler's Rapidgator files and JAV listing sites without seeing a scene twice: finds each scene's description page, remembers seen scenes across sites, opens all unseen scenes, keeps a wanted list and a not-interested list (sent to filehostcrawler), can show VR scenes only, sends torrents to qBittorrent and copies Rapidgator links.
 // @match        https://sukebei.nyaa.si/*
 // @match        https://nyaa.si/*
@@ -995,7 +995,9 @@
   // Returns the buttons; callers attach behaviour to openAll / hide.
   // `mount`: an element of the page to put the toolbar in (inline, its panels open below it) instead of the fixed
   // position of the setting (filehostcrawler: a fixed bar would cover the page's own header).
-  function makeToolbar(withNext, mount) {
+  // `pageFilters`: the page has its own filters (filehostcrawler: Unseen only, VR only): no "Hide checked" / "VR only"
+  // buttons, `hide` is null.
+  function makeToolbar(withNext, mount, pageFilters) {
     const [vert, horiz] = mount ? ['top', 'left'] : getToolbarPos().split('-');   // 'top'|'bottom', 'left'|'center'|'right'
     const hCss = horiz === 'center' ? 'left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100vw - 16px);'
                                     : horiz + ':8px;';
@@ -1012,11 +1014,11 @@
     const openAll = bb('Open all unchecked', '#2a8');
     const nextCount = getOpenNext();
     const openNext = withNext && nextCount ? bb('Open next ' + nextCount, '#2a8', 'Opens the next ' + nextCount + ' unseen scenes, following the next pages if needed') : null;
-    const hide = bb('', '#3582f7');
-    const vrBtn = bb(vrOnly() ? '✓ VR only' : 'VR only', vrOnly() ? '#c33' : '#555',
+    const hide = pageFilters ? null : bb('', '#3582f7');
+    const vrBtn = pageFilters ? null : bb(vrOnly() ? '✓ VR only' : 'VR only', vrOnly() ? '#c33' : '#555',
       vrOnly() ? 'Showing VR scenes only (studios not known stay, with a "VR? yes / no" chooser). Click to show every scene.'
                : 'Click to show VR scenes only');
-    vrBtn.addEventListener('click', () => { GM_setValue(VRONLY, !vrOnly()); location.reload(); });
+    if (vrBtn) vrBtn.addEventListener('click', () => { GM_setValue(VRONLY, !vrOnly()); location.reload(); });
     const wanted = bb('★ Wanted', '#c80', 'Scenes marked "I want"');
     const spotted = bb('📁 Folders', '#2a6f97', 'Rapidgator folder links seen on these pages');
     const gear = bb('⚙', '#555', 'Settings (qBittorrent, ignored prefixes, toolbar position…)');
@@ -1028,7 +1030,7 @@
       vrRecent.href = location.origin + '/' + lang + '/search.php#vr-recent';
       vrRecent.title = 'New search: Genre = VR, released in the last ' + JAVLIB_RECENT_DAYS + ' days (by month)';
     }
-    bar.append(openAll, ...(openNext ? [openNext] : []), hide, vrBtn, wanted, spotted, ...(vrRecent ? [vrRecent] : []), gear);
+    bar.append(openAll, ...(openNext ? [openNext] : []), ...(pageFilters ? [] : [hide, vrBtn]), wanted, spotted, ...(vrRecent ? [vrRecent] : []), gear);
     const below = mk('div', 'display:flex;flex-direction:column;align-items:' + side + ';gap:4px' +
       (mount ? ';position:absolute;top:100%;left:0;margin-top:4px' : ''));
     col.append(bar, below);
@@ -1560,7 +1562,7 @@
     const bars = document.querySelectorAll('#t-files .bar');
     if (GM_getValue(FHC, null) === null) GM_setValue(FHC, location.origin);   // first visit: scene pages can ask this server
     // Exchange with the server: it gets the wanted, seen, not-interested and not-found lists (and your VR / not VR
-    // studios) for its Files tab filters ("wanted only", "hide checked", "VR only"): the server leaves the checked scenes
+    // studios) for its Files tab filters ("Unseen only", "VR only"; wanted scenes first): the server leaves the checked scenes
     // out of its pages, so they are full. Sent now and at every change made in any tab;
     // this script gets its VR studio list (from the r18.dev database).
     let pushTimer = null, pushedOnce = false;
@@ -1574,8 +1576,8 @@
                                  not_found: Object.keys(getNF()).map((k) => k.toUpperCase()), vr: m.vr, notvr: m.notvr }) });
         if (r.ok && !pushedOnce) {                 // first sync: show the list again with the new filters
           pushedOnce = true;
-          const tri = document.getElementById('qTri');
-          if (tri) tri.dispatchEvent(new Event('change'));
+          const unseen = document.getElementById('qUnseen');
+          if (unseen) unseen.dispatchEvent(new Event('change'));
         }
       } catch (e) { /* the server is older or down: no filters, nothing else changes */ }
     };
@@ -1592,11 +1594,16 @@
       a.sil-link.sil-nf { background:#fee; color:#a55 !important; border-color:#dbb; font-size:9px; font-weight:normal; }
       span.sil-want { margin-right:4px; padding:0 4px; font:bold 11px Arial,sans-serif; color:#fff; background:#c80;
                       border:1px solid #a60; border-radius:3px; }
-      tr.sil-seen td, tr.sil-nf td, tr.sil-notvr td { opacity:.45; }
-      body.sil-hide tr.sil-old { display:none; }`;
+      tr.sil-seen td, tr.sil-nf td { opacity:.45; }`;
     document.head.appendChild(st);
-    const { openAll, openNext, hide } = makeToolbar(true, bars[bars.length - 1]);
+    // The page's own filters (Unseen only, VR only) leave rows out on the server: this script hides nothing here
+    const { openAll, openNext } = makeToolbar(true, bars[bars.length - 1], true);
     const val = (sel) => { const e = document.querySelector(sel); return e ? e.value : ''; };
+    const checked = (sel) => { const e = document.querySelector(sel); return !!(e && e.checked); };
+    const filterOn = (sel) => !checked('#qAll') && checked(sel);   // the page's filters, left out by its "Everything"
+    const pageType = () => (filterOn('#qVideo') ? 'video' : 'all');
+    // "STUDIO VR? yes / no" for a scene of an unknown studio: while the page's VR only filter is on
+    const askVrHere = (key) => !!key && filterOn('#qVr') && vrStateKey(key) === '?';
     const api = async (params) => {
       const r = await fetch('/api/files?' + new URLSearchParams(params), { headers: { 'X-Filehostcrawler': '1' } });
       const d = await r.json().catch(() => ({}));
@@ -1617,7 +1624,7 @@
       if (!want.size) return out;
       const rx2 = codesRx([...want].map((c) => c.split('-')));
       for (let offset = 0; ; offset += 2000) {
-        const d = await api({ rx2, type: val('#qType') || 'video', nw: 'hide', sort: 'file', dir: 'asc', limit: 2000, offset });
+        const d = await api({ rx2, type: pageType(), nw: 'hide', sort: 'file', dir: 'asc', limit: 2000, offset });
         (d.items || []).forEach((r) => {
           const c = (r.code || '').toUpperCase();
           if (want.has(c)) { if (!out.has(c)) out.set(c, []); out.get(c).push({ url: r.url, name: r.name }); }
@@ -1659,21 +1666,9 @@
         e.tr.classList.toggle('sil-seen', s === 'seen');
         e.tr.classList.toggle('sil-nf', s === 'nf');
         e.badge.style.display = s === 'want' ? '' : 'none';
-        e.tr.classList.toggle('sil-notvr', s !== 'want' && s !== 'busy' && notVr(e.key));   // "VR only"
-        if (e.vrq) e.vrq.style.display = askVr(e.key) ? '' : 'none';
+        e.vrq.style.display = askVrHere(e.key) ? '' : 'none';
       });
     }
-    // "Hide checked rows": only rows already checked when the table is drawn or the button is clicked, so a row
-    // doesn't vanish under the cursor right after its lookup.
-    const HIDE = 'hideSeen:filehostcrawler';
-    function applyHide() {
-      const h = GM_getValue(HIDE, true);
-      const done = (e) => ['sil-seen', 'sil-nf', 'sil-notvr'].some((c) => e.tr.classList.contains(c));
-      registry.forEach((e) => e.tr.classList.toggle('sil-old', h && done(e)));
-      document.body.classList.toggle('sil-hide', h);
-      hide.textContent = (h ? 'Show' : 'Hide') + ' checked rows (' + registry.filter(done).length + ')';
-    }
-    hide.addEventListener('click', () => { GM_setValue(HIDE, !GM_getValue(HIDE, true)); applyHide(); });
 
     // One ℹ link per row. File rows: Scene | Release | File (link) | ...; "one row per scene": Scene (bold) | Files | Example | ...
     function decorate(tr) {
@@ -1687,7 +1682,7 @@
       e.link.className = 'sil-link'; e.link.href = '#'; e.link.title = 'Find info for ' + code + ' (remembers its Rapidgator links)';
       e.badge = document.createElement('span');
       e.badge.className = 'sil-want'; e.badge.textContent = '★ wanted';
-      if (vrOnly()) e.vrq = vrChooser(m[1]);
+      e.vrq = vrChooser(m[1]);
       const onUse = async (ev) => {
         if (ev.type === 'auxclick' && ev.button !== 1) return;
         ev.preventDefault(); ev.stopPropagation();
@@ -1706,7 +1701,7 @@
       };
       e.link.addEventListener('click', onUse);
       e.link.addEventListener('auxclick', onUse);
-      td.prepend(e.link, e.badge, ...(e.vrq ? [e.vrq] : []));
+      td.prepend(e.link, e.badge, e.vrq);
       return e;
     }
     // The page replaces the whole table body: decorate the new rows, forget the old ones.
@@ -1721,7 +1716,6 @@
           if (tr.silEntry !== 'none') registry.push(tr.silEntry);
         });
         paintAll();
-        applyHide();
       } finally { drawing = false; }
     }
     new MutationObserver(() => { if (!drawing) redraw(); }).observe(body, { childList: true });
@@ -1759,7 +1753,7 @@
       found.reverse();                          // new tabs are inserted right after this one
       found.filter((f) => !f.opened).forEach((f) => openBg(f.url));
     };
-    const unchecked = (e, o, nf) => !busy.has(e.key) && !o[e.key] && !nf[e.lc] && !notVr(e.key);
+    const unchecked = (e, o, nf) => !busy.has(e.key) && !o[e.key] && !nf[e.lc];   // not VR: the page's VR only filter
 
     // "Open all unchecked": the unchecked scenes of the rows shown.
     let busyAll = false;
@@ -1789,12 +1783,14 @@
       try {
         let sort = {};
         try { sort = JSON.parse(localStorage.rgSort || '{}'); } catch (err) { /* the page's default */ }
-        const typed = [...val('#qCodes').matchAll(/(\d{0,4}[A-Za-z]+)[-_ ]*(\d+)/g)].map((m) => [m[1], m[2]]);
-        const rxOn = document.querySelector('#qRxOn');
-        const query = { q: val('#qText').trim(), type: val('#qType') || 'video', new: val('#qNew'), nw: val('#qNw') || 'hide',
-                        rx: rxOn && rxOn.checked ? val('#qRx').trim() : '', rx2: codesRx(typed),
+        // the page's search box: only scene codes -> matched as codes, like the page does; anything else -> text
+        const text = val('#qText'), CODE = /(\d{0,4}[A-Za-z]+)[-_ ]*(\d+)/g;
+        const typed = [...text.matchAll(CODE)].map((m) => [m[1], m[2]]);
+        const onlyCodes = typed.length > 0 && !text.replace(CODE, '').replace(/[\s,;]+/g, '');
+        const query = { q: onlyCodes ? '' : text.trim(), rx2: onlyCodes ? codesRx(typed) : '', type: pageType(),
+                        unmarked: filterOn('#qUnmarked') ? '1' : '', nw: filterOn('#qWorking') ? 'hide' : 'show',
                         sort: sort.key || 'seen', dir: sort.dir || 'desc', group: 'code', limit: 2000,
-                        tri: 'hideni', vr: vrOnly() ? '1' : '' };   // checked and not VR scenes left out by the server
+                        tri: 'hideni', vr: filterOn('#qVr') ? '1' : '' };   // checked (and, with VR only, not VR) scenes left out by the server
         const o = getOpened(), nf = getNF(), ign = getIgnored(), keys = new Set();
         const found = [];
         let offset = 0, total = Infinity, queue = [], stop = '';
